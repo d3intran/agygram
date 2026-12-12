@@ -4,8 +4,8 @@ pub(crate) mod protocol;
 pub(crate) mod watchdog;
 pub use acp::shutdown_acp_pool;
 pub use persistent::{
-    configure_persistent_pool, evict_chat_worker, evict_idle_for_budget, is_pooled_worker_pid,
-    shutdown_persistent_pool,
+    attach_detached_permit, configure_persistent_pool, evict_chat_worker, evict_idle_for_budget,
+    has_idle_worker, is_pooled_worker_pid, shutdown_persistent_pool,
 };
 pub use protocol::*;
 pub use watchdog::*;
@@ -36,12 +36,14 @@ const MAX_PENDING_DETACH_EVENTS: usize = 2048;
 pub(crate) const DETACH_GRACE_BACKGROUND: Duration = Duration::from_millis(1500);
 /// Longer grace window when no background activity was seen, avoiding false detachments on slow
 /// `agy` exit cleanup.
-pub(crate) const DETACH_GRACE_IDLE: Duration = Duration::from_millis(5000);
+pub(crate) const DETACH_GRACE_IDLE: Duration = Duration::from_millis(12000);
 const FINAL_RESULT_PASSIVE_GRACE: Duration = Duration::from_secs(2);
 const FINAL_RESULT_SIGINT_GRACE: Duration = Duration::from_secs(3);
 const CANCEL_SIGINT_GRACE: Duration = Duration::from_secs(5);
 const CLI_SUBCOMMAND_TIMEOUT: Duration = Duration::from_secs(30);
 const CLI_UPDATE_TIMEOUT: Duration = Duration::from_secs(120);
+const CONVERSATION_MAINT_TIMEOUT: Duration = Duration::from_secs(120);
+const LOGIN_STATUS_TIMEOUT: Duration = Duration::from_secs(15);
 const AGENTS_CACHE_TTL: Duration = Duration::from_secs(600);
 const SKILL_NAMES_CACHE_TTL: Duration = Duration::from_secs(120);
 const MAX_TRANSCRIPT_TITLE_SCAN_LINES: usize = 40;
@@ -172,7 +174,140 @@ pub struct ExecutionParams<'a> {
     pub settings_json: Option<String>,
     pub json_schema: Option<&'a str>,
     pub remote_agent: bool,
+    pub disable_slash_commands: bool,
+    pub print_timeout_secs: Option<u64>,
+    pub auto_compact_override_tokens: Option<u64>,
     pub backend: ExecutorBackend,
+}
+
+fn default_sensitive_deny_paths_with(
+    home: Option<&Path>,
+    custom_config_path: Option<&str>,
+) -> Vec<String> {
+    let mut paths = vec![
+        "~/.config/agygram/*".to_string(),
+        "~/.config/userbot/*".to_string(),
+        "~/.ssh/*".to_string(),
+    ];
+    if let Some(home_dir) = home {
+        for rel in [".config/agygram/*", ".config/userbot/*", ".ssh/*"] {
+            let abs = home_dir.join(rel).to_string_lossy().into_owned();
+            if !paths.contains(&abs) {
+                paths.push(abs);
+            }
+        }
+    }
+    if let Some(custom_raw) = custom_config_path.map(str::trim).filter(|s| !s.is_empty()) {
+        let custom_dir = Path::new(custom_raw)
+            .parent()
+            .filter(|p| !p.as_os_str().is_empty())
+            .map_or_else(|| PathBuf::from("."), Path::to_path_buf);
+        let pattern = custom_dir.join("*").to_string_lossy().into_owned();
+        if !pattern.is_empty() && !paths.contains(&pattern) {
+            paths.push(pattern);
+        }
+    }
+    paths
+}
+
+/// Returns the canonical list of sensitive path patterns denied to `agy` tool calls
+/// (`~/.config/agygram/*`, `~/.config/userbot/*`, `~/.ssh/*`, expanded `$HOME` equivalents,
+/// plus `Config::get_config_dir()/*` when a custom `AGYGRAM_CONFIG_PATH` is set).
+#[must_use]
+pub fn default_sensitive_deny_paths() -> Vec<String> {
+    let home = dirs::home_dir();
+    let custom = std::env::var("AGYGRAM_CONFIG_PATH").ok();
+    let mut paths = default_sensitive_deny_paths_with(home.as_deref(), custom.as_deref());
+    if custom.as_deref().is_some_and(|v| !v.trim().is_empty()) {
+        let cfg_dir_pattern = crate::config::Config::get_config_dir()
+            .join("*")
+            .to_string_lossy()
+            .into_owned();
+        if !cfg_dir_pattern.is_empty() && !paths.contains(&cfg_dir_pattern) {
+            paths.push(cfg_dir_pattern);
+        }
+    }
+    paths
+}
+
+/// Returns `true` when CLI stderr or result error text indicates that a requested
+/// `--conversation <id>` no longer exists on disk (`agy 1.5.20+`).
+#[must_use]
+pub(crate) fn is_conversation_not_found_error(text: &str) -> bool {
+    crate::text::contains_ascii_case_insensitive_str(text, "conversation")
+        && crate::text::contains_ascii_case_insensitive_str(text, "not found")
+}
+
+/// Runs `agy conversations compact --yes --delete-backups`, guarded by `metadata_cli_lock`
+/// with a 120s timeout.
+pub async fn compact_agy_conversations() -> Result<String> {
+    let out = crate::quota::run_metadata_cli_command(
+        &["conversations", "compact", "--yes", "--delete-backups"],
+        CONVERSATION_MAINT_TIMEOUT,
+        "agy conversations compact",
+    )
+    .await?;
+    let combined = combine_cli_output(
+        &String::from_utf8_lossy(&out.stdout),
+        &String::from_utf8_lossy(&out.stderr),
+    );
+    let clean = strip_ansi_codes(&combined).trim().to_string();
+    if !out.status.success() {
+        anyhow::bail!(
+            "agy conversations compact failed (status {:?}): {}",
+            out.status.code(),
+            clean
+        );
+    }
+    Ok(clean)
+}
+
+/// Runs `agy conversations clean --older-than <older_than> --keep-recent <keep_recent> --yes`,
+/// guarded by `metadata_cli_lock` with a 120s timeout.
+pub async fn clean_agy_conversations(older_than: &str, keep_recent: usize) -> Result<String> {
+    let older_trimmed = older_than.trim();
+    if !crate::models::is_safe_cli_value(older_trimmed) {
+        anyhow::bail!("invalid older_than duration: {older_than:?}");
+    }
+    let keep_str = keep_recent.to_string();
+    let out = crate::quota::run_metadata_cli_command(
+        &[
+            "conversations",
+            "clean",
+            "--older-than",
+            older_trimmed,
+            "--keep-recent",
+            &keep_str,
+            "--yes",
+        ],
+        CONVERSATION_MAINT_TIMEOUT,
+        "agy conversations clean",
+    )
+    .await?;
+    let combined = combine_cli_output(
+        &String::from_utf8_lossy(&out.stdout),
+        &String::from_utf8_lossy(&out.stderr),
+    );
+    let clean = strip_ansi_codes(&combined).trim().to_string();
+    if !out.status.success() {
+        anyhow::bail!(
+            "agy conversations clean failed (status {:?}): {}",
+            out.status.code(),
+            clean
+        );
+    }
+    Ok(clean)
+}
+
+/// Checks whether `agy` currently holds an active OAuth login session (`agy login --status`).
+pub async fn check_agy_login_status() -> Result<bool> {
+    let out = crate::quota::run_metadata_cli_command(
+        &["login", "--status"],
+        LOGIN_STATUS_TIMEOUT,
+        "agy login --status",
+    )
+    .await?;
+    Ok(out.status.success())
 }
 
 fn format_permission_deny_rule(raw: &str) -> Option<String> {
@@ -345,10 +480,13 @@ impl Default for StdoutResult {
 }
 
 fn is_background_tool_name(name: &str) -> bool {
+    let lower = name.trim().to_ascii_lowercase();
+    let bare = lower.rsplit(':').next().unwrap_or(&lower);
     matches!(
-        name,
+        bare,
         "invoke_subagent" | "swarm" | "schedule" | "run_workflow"
-    ) || crate::text::contains_ascii_case_insensitive_str(name, "subagent")
+    ) || bare.contains("subagent")
+        || bare.starts_with("swarm")
 }
 
 /// Pure, testable stream-json parser and turn/detachment state machine.
@@ -1131,6 +1269,18 @@ fn build_agy_command_with_prompt(params: &ExecutionParams<'_>, final_prompt: &st
         cmd.arg("--remote-agent");
     }
 
+    if params.disable_slash_commands {
+        cmd.arg("--disable-slash-commands");
+    }
+
+    if let Some(secs) = params.print_timeout_secs.filter(|&s| s > 0) {
+        cmd.arg("--print-timeout").arg(format!("{secs}s"));
+    }
+
+    if let Some(tokens) = params.auto_compact_override_tokens.filter(|&v| v > 0) {
+        cmd.env("AGY_CLI_AUTO_COMPACT_OVERRIDE", tokens.to_string());
+    }
+
     cmd.stdin(Stdio::null());
     cmd.stdout(Stdio::piped()).stderr(Stdio::piped());
     cmd
@@ -1381,17 +1531,18 @@ fn spawn_background_reaper(
     mut stdout_task: tokio::task::JoinHandle<StdoutResult>,
     mut stderr_task: tokio::task::JoinHandle<String>,
     wait_timeout: Duration,
-    mode_label: &'static str,
     budget_guard: persistent::ExternalProcessBudgetGuard,
+    detached_guard: Option<persistent::DetachedDrainerGuard>,
 ) {
     tokio::spawn(async move {
+        let _detached_guard = detached_guard;
         let _budget_guard = budget_guard;
         match tokio::time::timeout(wait_timeout, child.wait()).await {
-            Ok(_) => debug!(pid = ?child_pid, mode = mode_label, "agy process exited cleanly"),
+            Ok(_) => debug!(pid = ?child_pid, mode = "detached", "agy process exited cleanly"),
             Err(_) => {
                 warn!(
                     pid = ?child_pid,
-                    mode = mode_label,
+                    mode = "detached",
                     timeout_secs = wait_timeout.as_secs(),
                     "agy process exceeded reaper timeout; killing process group"
                 );
@@ -1750,13 +1901,14 @@ async fn collect_skill_sections() -> Result<Vec<(&'static str, Vec<(String, Stri
     let mut sections: Vec<(&'static str, Vec<(String, String)>)> = Vec::new();
     let mut seen_dirs: FxHashSet<PathBuf> = FxHashSet::default();
 
-    // 1. Workspace `.agents/skills` (walking from cwd up to git root when distinct from home).
+    // 1. Workspace `.agents/skills` and `.agent/skills` (walking from cwd up to git root when distinct from home).
     if let Ok(cwd) = std::env::current_dir() {
         let mut ws_skills = Vec::new();
         let mut cur: Option<&Path> = Some(cwd.as_path());
         while let Some(dir) = cur {
             if dir != home.as_path() {
                 ws_skills.extend(scan_skill_dir(&dir.join(".agents/skills"), &mut seen_dirs).await);
+                ws_skills.extend(scan_skill_dir(&dir.join(".agent/skills"), &mut seen_dirs).await);
             }
             if tokio::fs::try_exists(dir.join(".git"))
                 .await
@@ -1768,13 +1920,14 @@ async fn collect_skill_sections() -> Result<Vec<(&'static str, Vec<(String, Stri
         }
         if !ws_skills.is_empty() {
             ws_skills.sort_unstable_by(|a, b| a.0.cmp(&b.0));
-            sections.push(("Workspace Skills (.agents)", ws_skills));
+            sections.push(("Workspace Skills (.agents/.agent)", ws_skills));
         }
     }
 
     // 2. Global user skills.
     let global_dirs = [
         ("User Skills (.agents)", home.join(".agents/skills")),
+        ("User Skills (.agent)", home.join(".agent/skills")),
         ("User Skills (.gemini)", home.join(".gemini/config/skills")),
     ];
     for (section, dir) in global_dirs {
@@ -1792,6 +1945,8 @@ async fn collect_skill_sections() -> Result<Vec<(&'static str, Vec<(String, Stri
     {
         plugin_skills
             .extend(scan_plugin_skills_root(&cwd.join(".agents/plugins"), &mut seen_dirs).await);
+        plugin_skills
+            .extend(scan_plugin_skills_root(&cwd.join(".agent/plugins"), &mut seen_dirs).await);
     }
     if !plugin_skills.is_empty() {
         plugin_skills.sort_unstable_by(|a, b| a.0.cmp(&b.0));
@@ -1947,19 +2102,88 @@ async fn wait_cancelled(token: &Option<CancellationToken>) {
     }
 }
 
+enum PrintAttemptOutcome {
+    Done(Box<ExecutionResult>),
+    ConversationNotFound,
+}
+
+impl PrintAttemptOutcome {
+    #[inline]
+    fn done(res: ExecutionResult) -> Self {
+        Self::Done(Box::new(res))
+    }
+}
+
 async fn run_prompt_print(
-    params: ExecutionParams<'_>,
+    mut params: ExecutionParams<'_>,
     stream_tx: mpsc::Sender<StreamEvent>,
-    pid_tx: Option<tokio::sync::oneshot::Sender<u32>>,
+    mut pid_tx: Option<tokio::sync::oneshot::Sender<u32>>,
     idle_timeout_secs: u64,
     max_execution_secs: u64,
     turn_cancel: Option<CancellationToken>,
 ) -> Result<ExecutionResult> {
+    let can_retry_stale_conv = params
+        .conversation_id
+        .map(str::trim)
+        .is_some_and(|s| !s.is_empty());
+
+    match Box::pin(run_prompt_print_once(
+        &params,
+        stream_tx.clone(),
+        &mut pid_tx,
+        idle_timeout_secs,
+        max_execution_secs,
+        turn_cancel.clone(),
+        can_retry_stale_conv,
+    ))
+    .await?
+    {
+        PrintAttemptOutcome::Done(res) => Ok(*res),
+        PrintAttemptOutcome::ConversationNotFound => {
+            warn!(
+                chat_id = params.chat_id,
+                stale_conv_id = ?params.conversation_id,
+                "stale conversation not found in print mode; retrying once as fresh conversation"
+            );
+            params.conversation_id = None;
+            params.is_first_turn = true;
+            match Box::pin(run_prompt_print_once(
+                &params,
+                stream_tx,
+                &mut pid_tx,
+                idle_timeout_secs,
+                max_execution_secs,
+                turn_cancel,
+                false,
+            ))
+            .await?
+            {
+                PrintAttemptOutcome::Done(mut res) => {
+                    res.conversation_reset = true;
+                    Ok(*res)
+                }
+                PrintAttemptOutcome::ConversationNotFound => {
+                    unreachable!("second attempt has can_retry_stale_conv == false")
+                }
+            }
+        }
+    }
+}
+
+async fn run_prompt_print_once(
+    params: &ExecutionParams<'_>,
+    stream_tx: mpsc::Sender<StreamEvent>,
+    pid_tx: &mut Option<tokio::sync::oneshot::Sender<u32>>,
+    idle_timeout_secs: u64,
+    max_execution_secs: u64,
+    turn_cancel: Option<CancellationToken>,
+    can_retry_stale_conv: bool,
+) -> Result<PrintAttemptOutcome> {
     if turn_cancel
         .as_ref()
         .is_some_and(CancellationToken::is_cancelled)
     {
-        return Ok(ExecutionResult {
+        return Ok(PrintAttemptOutcome::done(ExecutionResult {
             output: String::new(),
             conversation_id: normalize_conversation_id(params.conversation_id.map(str::to_string)),
             status: "CANCELED".to_string(),
@@ -1971,9 +2195,10 @@ async fn run_prompt_print(
             saw_checkpoint: false,
             duration_seconds: Some(0.0),
             detached: false,
+            conversation_reset: false,
             finished_reason: Some("canceled".to_string()),
             structured_output: None,
-        });
+        }));
     }
 
     // Enforce low-RAM budget and evict any warm worker on the same chat/conversation BEFORE spawn.
@@ -1989,11 +2214,11 @@ async fn run_prompt_print(
 
     let (final_prompt, sys_prompt_injected) =
         format_effective_prompt_with_flag(params.prompt, params.system_prompt);
-    let mut cmd = build_agy_command_with_prompt(&params, final_prompt.as_ref());
+    let mut cmd = build_agy_command_with_prompt(params, final_prompt.as_ref());
     let mut child = cmd.spawn().context("Failed to spawn agy CLI process")?;
     let child_pid = child.id();
     if let Some(pid) = child_pid
-        && let Some(tx) = pid_tx
+        && let Some(tx) = pid_tx.take()
     {
         let _ = tx.send(pid);
     }
@@ -2205,7 +2430,7 @@ async fn run_prompt_print(
                 .and_then(|res| res.conversation_id),
         );
         cleanup_guard.disarm();
-        return Ok(ExecutionResult {
+        return Ok(PrintAttemptOutcome::done(ExecutionResult {
             output: String::new(),
             conversation_id: conv_after_cancel,
             status: "CANCELED".to_string(),
@@ -2217,9 +2442,10 @@ async fn run_prompt_print(
             saw_checkpoint: false,
             duration_seconds: Some(start_time.elapsed().as_secs_f64()),
             detached: false,
+            conversation_reset: false,
             finished_reason: Some("canceled".to_string()),
             structured_output: None,
-        });
+        }));
     }
 
     if let Some(reason) = timeout_reason {
@@ -2242,7 +2468,7 @@ async fn run_prompt_print(
 
         let (error_event, summary_msg) = format_timeout_messages(reason);
         let _ = stream_tx.send(StreamEvent::Error(error_event)).await;
-        return Ok(ExecutionResult {
+        return Ok(PrintAttemptOutcome::done(ExecutionResult {
             output: summary_msg,
             conversation_id: conv_after_timeout,
             status: "TIMEOUT".to_string(),
@@ -2254,9 +2480,10 @@ async fn run_prompt_print(
             saw_checkpoint: false,
             duration_seconds: None,
             detached: false,
+            conversation_reset: false,
             finished_reason: Some("timeout".to_string()),
             structured_output: None,
-        });
+        }));
     }
 
     let status = exit_status.and_then(|r| r.ok());
@@ -2268,6 +2495,12 @@ async fn run_prompt_print(
             final_output = "Task completed with no text output.".to_string();
         }
         let succeeded = final_data.final_status.eq_ignore_ascii_case("SUCCESS");
+        if !succeeded && can_retry_stale_conv && is_conversation_not_found_error(&final_output) {
+            let _ = detach_tx.send(DetachDecision::Synchronous);
+            cleanup_guard.disarm();
+            spawn_final_result_reaper(child, child_pid, stdout_task, stderr_task, budget_guard);
+            return Ok(PrintAttemptOutcome::ConversationNotFound);
+        }
         let _ = stream_tx
             .send(StreamEvent::Result(Box::new(StreamResultData {
                 conversation_id: conv_id.clone(),
@@ -2289,7 +2522,7 @@ async fn run_prompt_print(
         cleanup_guard.disarm();
         spawn_final_result_reaper(child, child_pid, stdout_task, stderr_task, budget_guard);
 
-        return Ok(ExecutionResult {
+        return Ok(PrintAttemptOutcome::done(ExecutionResult {
             output: final_output,
             conversation_id: conv_id,
             status: final_data.final_status,
@@ -2301,9 +2534,10 @@ async fn run_prompt_print(
             saw_checkpoint: final_data.saw_checkpoint,
             duration_seconds: final_data.final_duration,
             detached: false,
+            conversation_reset: false,
             finished_reason: final_data.final_finished_reason,
             structured_output: final_data.final_structured_output,
-        });
+        }));
     }
 
     if let Some(detached) = turn_detached_data {
@@ -2333,6 +2567,7 @@ async fn run_prompt_print(
         let remaining_timeout = max_exec_timeout
             .saturating_sub(start_time.elapsed())
             .max(Duration::from_secs(60));
+        let detached_guard = persistent::DetachedDrainerGuard::register(params.chat_id);
         cleanup_guard.disarm();
         spawn_background_reaper(
             child,
@@ -2340,11 +2575,11 @@ async fn run_prompt_print(
             stdout_task,
             stderr_task,
             remaining_timeout,
-            "detached",
             budget_guard,
+            Some(detached_guard),
         );
 
-        return Ok(ExecutionResult {
+        return Ok(PrintAttemptOutcome::done(ExecutionResult {
             output: final_output,
             conversation_id: conv_id,
             status: detached.final_status,
@@ -2356,9 +2591,10 @@ async fn run_prompt_print(
             saw_checkpoint: detached.saw_checkpoint,
             duration_seconds: detached.final_duration,
             detached: true,
+            conversation_reset: false,
             finished_reason: detached.final_finished_reason,
             structured_output: detached.final_structured_output,
-        });
+        }));
     }
 
     let _ = detach_tx.send(DetachDecision::Synchronous);
@@ -2371,6 +2607,13 @@ async fn run_prompt_print(
     cleanup_guard.disarm();
 
     let exit_failed = status.is_none_or(|s| !s.success());
+    if can_retry_stale_conv
+        && (exit_failed || !stdout_res.final_status.eq_ignore_ascii_case("SUCCESS"))
+        && (is_conversation_not_found_error(&stderr_text)
+            || is_conversation_not_found_error(&stdout_res.accumulated_text))
+    {
+        return Ok(PrintAttemptOutcome::ConversationNotFound);
+    }
     if exit_failed {
         stdout_res.final_status = "ERROR".to_string();
         if stdout_res.final_finished_reason.is_none() {
@@ -2416,7 +2659,7 @@ async fn run_prompt_print(
         })))
         .await;
 
-    Ok(ExecutionResult {
+    Ok(PrintAttemptOutcome::done(ExecutionResult {
         output: final_output,
         conversation_id: conv_id,
         status: stdout_res.final_status,
@@ -2428,9 +2671,10 @@ async fn run_prompt_print(
         saw_checkpoint: stdout_res.saw_checkpoint,
         duration_seconds: stdout_res.final_duration,
         detached: false,
+        conversation_reset: false,
         finished_reason: stdout_res.final_finished_reason,
         structured_output: stdout_res.final_structured_output,
-    })
+    }))
 }
 
 impl AgyExecutor {
@@ -3465,7 +3709,7 @@ mod tests {
     #[test]
     fn build_agy_command_enforces_effort_compatibility_and_safe_flags() {
         assert_eq!(DETACH_GRACE_BACKGROUND, Duration::from_millis(1500));
-        assert_eq!(DETACH_GRACE_IDLE, Duration::from_millis(5000));
+        assert_eq!(DETACH_GRACE_IDLE, Duration::from_millis(12000));
 
         let make_cmd = |model: &str, effort: &str| {
             let params = ExecutionParams {
@@ -3485,6 +3729,9 @@ mod tests {
                 settings_json: None,
                 json_schema: None,
                 remote_agent: false,
+                disable_slash_commands: false,
+                print_timeout_secs: None,
+                auto_compact_override_tokens: None,
                 backend: ExecutorBackend::Print,
             };
             build_agy_command(&params)
@@ -3601,12 +3848,26 @@ mod tests {
             settings_json: Some(settings.clone()),
             json_schema: Some(r#"{"type":"object"}"#),
             remote_agent: true,
+            disable_slash_commands: true,
+            print_timeout_secs: Some(80),
+            auto_compact_override_tokens: Some(160_000),
             backend: ExecutorBackend::Print,
         };
-        let args: Vec<String> = build_agy_command(&params)
+        let cmd = build_agy_command(&params);
+        let args: Vec<String> = cmd
             .as_std()
             .get_args()
             .map(|a| a.to_string_lossy().into_owned())
+            .collect();
+        let envs: Vec<(String, Option<String>)> = cmd
+            .as_std()
+            .get_envs()
+            .map(|(k, v)| {
+                (
+                    k.to_string_lossy().into_owned(),
+                    v.map(|val| val.to_string_lossy().into_owned()),
+                )
+            })
             .collect();
         let p_idx = args.iter().position(|a| a == "-p").unwrap();
         assert!(args[p_idx + 1].starts_with("/plan design api"));
@@ -3616,6 +3877,11 @@ mod tests {
         let j_idx = args.iter().position(|a| a == "--json-schema").unwrap();
         assert_eq!(args[j_idx + 1], r#"{"type":"object"}"#);
         assert!(args.contains(&"--remote-agent".to_string()));
+        assert!(args.contains(&"--disable-slash-commands".to_string()));
+        assert!(args.windows(2).any(|w| w == ["--print-timeout", "80s"]));
+        assert!(envs.iter().any(|(k, v)| {
+            k == "AGY_CLI_AUTO_COMPACT_OVERRIDE" && v.as_deref() == Some("160000")
+        }));
     }
 
     #[test]
@@ -4284,5 +4550,39 @@ mod tests {
             ev,
             StreamEvent::Result(r) if r.response.is_empty() && r.saw_checkpoint && r.context_tokens == Some(0)
         )));
+    }
+
+    #[test]
+    fn v19_helpers_detect_background_tools_stale_conversations_and_custom_deny_paths() {
+        assert!(super::is_background_tool_name("schedule"));
+        assert!(super::is_background_tool_name("default_api:schedule"));
+        assert!(super::is_background_tool_name("swarm"));
+        assert!(super::is_background_tool_name("swarm_wait"));
+        assert!(super::is_background_tool_name("run_workflow"));
+        assert!(super::is_background_tool_name("invoke_subagent"));
+        assert!(super::is_background_tool_name("custom_subagent_runner"));
+        assert!(!super::is_background_tool_name("read_file"));
+        assert!(!super::is_background_tool_name("run_command"));
+
+        assert!(super::is_conversation_not_found_error(
+            r#"Error: conversation "abc-123" not found"#
+        ));
+        assert!(super::is_conversation_not_found_error(
+            "CONVERSATION xyz NOT FOUND on disk"
+        ));
+        assert!(!super::is_conversation_not_found_error("file not found"));
+        assert!(!super::is_conversation_not_found_error(
+            "conversation loaded"
+        ));
+
+        let deny = super::default_sensitive_deny_paths_with(
+            Some(std::path::Path::new("/home/tester")),
+            Some("/srv/agygram/prod/config.toml"),
+        );
+        assert!(deny.iter().any(|p| p == "~/.config/agygram/*"));
+        assert!(deny.iter().any(|p| p == "~/.config/userbot/*"));
+        assert!(deny.iter().any(|p| p == "~/.ssh/*"));
+        assert!(deny.iter().any(|p| p == "/home/tester/.config/agygram/*"));
+        assert!(deny.iter().any(|p| p == "/srv/agygram/prod/*"));
     }
 }

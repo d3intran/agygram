@@ -453,6 +453,38 @@ pub fn looks_sensitive(name: &str) -> bool {
         .any(|needle| contains_ascii_case_insensitive(bytes, needle))
 }
 
+/// Computes the Unicode character-level Levenshtein edit distance between `a` and `b`.
+#[must_use]
+pub fn levenshtein_distance(a: &str, b: &str) -> usize {
+    if a == b {
+        return 0;
+    }
+    let a_chars: Vec<char> = a.chars().collect();
+    let b_chars: Vec<char> = b.chars().collect();
+    if a_chars.is_empty() {
+        return b_chars.len();
+    }
+    if b_chars.is_empty() {
+        return a_chars.len();
+    }
+    let (shorter, longer) = if a_chars.len() <= b_chars.len() {
+        (&a_chars, &b_chars)
+    } else {
+        (&b_chars, &a_chars)
+    };
+    let mut prev: Vec<usize> = (0..=shorter.len()).collect();
+    let mut curr = vec![0usize; shorter.len() + 1];
+    for (i, &lc) in longer.iter().enumerate() {
+        curr[0] = i + 1;
+        for (j, &sc) in shorter.iter().enumerate() {
+            let cost = usize::from(lc != sc);
+            curr[j + 1] = (prev[j + 1] + 1).min(curr[j] + 1).min(prev[j] + cost);
+        }
+        std::mem::swap(&mut prev, &mut curr);
+    }
+    prev[shorter.len()]
+}
+
 // ---------------------------------------------------------------------------
 // Unified Markdown AST, GFM Table Normalization & Smart Table Layout Engine
 // ---------------------------------------------------------------------------
@@ -2486,5 +2518,17 @@ mod tests {
                 chunk.chars().count()
             );
         }
+    }
+
+    #[test]
+    fn levenshtein_distance_handles_ascii_and_unicode_edits() {
+        assert_eq!(levenshtein_distance("", ""), 0);
+        assert_eq!(levenshtein_distance("voice", "voice"), 0);
+        assert_eq!(levenshtein_distance("", "abc"), 3);
+        assert_eq!(levenshtein_distance("abc", ""), 3);
+        assert_eq!(levenshtein_distance("vioce", "voice"), 2);
+        assert_eq!(levenshtein_distance("efort", "effort"), 1);
+        assert_eq!(levenshtein_distance("stauts", "status"), 2);
+        assert_eq!(levenshtein_distance("你好", "你们"), 1);
     }
 }

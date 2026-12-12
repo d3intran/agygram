@@ -5,30 +5,91 @@
 //!   Gemini/default `160_000`).
 //! - Tier-1 immediate idle delay (`auto_compact_idle_secs`, default `30s`) above Tier-1 threshold.
 //! - Tier-2 idle-decay delay (`auto_compact_idle_decay_secs`, default `1800s`) above
-//!   `auto_compact_idle_threshold_tokens` (default `120_000`).
+//!   `auto_compact_idle_threshold_tokens` (default `95_000`).
 //! - Single `+60s` reschedule when skipped solely due to host busyness.
-//! - Low-cost `/compact` execution: forces `effort = "low"`, `sibling_model_for_effort(Low)`,
-//!   `showThinking: false` + `permissions.deny`, one-shot `Print` backend (after evicting warm
-//!   worker), and `BG_COMPACT_MAX_EXEC_SECS = 85` (< Telegram 90s transparent wait).
+//! - Reuses an already-parked warm `Persistent` worker for `chat_id` when slash-capable;
+//!   otherwise falls back to low-cost one-shot `Print` (`effort = "low"`, `print_timeout_secs = 80`).
+//! - Wires a `CancellationToken` into execution so new user turns, `/cancel`, and daemon shutdown
+//!   abort in-flight background compactions cleanly.
 
 use crate::config::{Config, ExecutorBackend};
-use crate::executor::{AgyExecutor, ExecutionParams, StreamEvent, build_session_settings_json};
+use crate::executor::{
+    AgyExecutor, ExecutionParams, StreamEvent, build_session_settings_json,
+    default_sensitive_deny_paths,
+};
 use crate::models::{Effort, sibling_model_for_effort};
 use crate::session::{
     BgCompactAttempt, BgCompactStartParams, ChatSession, SessionManager, TurnGuard,
 };
-use std::sync::Arc;
+use rustc_hash::FxHashMap;
+use std::sync::{Arc, Mutex as StdMutex, OnceLock};
 use std::time::{Duration, Instant};
 use tokio::sync::mpsc;
 use tracing::{debug, info, warn};
 
 const BG_COMPACT_IDLE_TIMEOUT_SECS: u64 = 75;
 const BG_COMPACT_MAX_EXEC_SECS: u64 = 85;
+const BG_COMPACT_PRINT_TIMEOUT_SECS: u64 = 80;
 pub(crate) const BG_COMPACT_MIN_TURN_COOLDOWN: u64 = 5;
 pub(crate) const BG_COMPACT_FAILURE_BACKOFF_TURNS: u64 = 3;
 const BG_COMPACT_BUSY_RESCHEDULE_SECS: u64 = 60;
+const NO_DROP_BACKOFF_STREAK: u8 = 2;
+const MAX_NO_DROP_ENTRIES: usize = 256;
 const CLAUDE_SOFT_CAP_TOKENS: u64 = 110_000;
 const GPT_OSS_SOFT_CAP_TOKENS: u64 = 80_000;
+
+static NO_DROP_STREAKS: OnceLock<StdMutex<FxHashMap<(i64, String), u8>>> = OnceLock::new();
+
+fn no_drop_streaks() -> &'static StdMutex<FxHashMap<(i64, String), u8>> {
+    NO_DROP_STREAKS.get_or_init(|| StdMutex::new(FxHashMap::default()))
+}
+
+/// Records a compaction attempt that completed without a `CHECKPOINT` or verified token drop.
+/// Returns `false` on the first miss (allowing a retry on the next eligible idle window instead of
+/// locking out permanently on the same turn count), and `true` once consecutive misses reach
+/// [`NO_DROP_BACKOFF_STREAK`] so failure backoff prevents tight loops.
+fn record_no_drop_should_backoff(chat_id: i64, conv_id: &str) -> bool {
+    let mut map = match no_drop_streaks().lock() {
+        Ok(g) => g,
+        Err(p) => p.into_inner(),
+    };
+    if map.len() >= MAX_NO_DROP_ENTRIES {
+        map.clear();
+    }
+    let key = (chat_id, conv_id.to_string());
+    let next = map.get(&key).copied().unwrap_or(0).saturating_add(1);
+    if next >= NO_DROP_BACKOFF_STREAK {
+        map.remove(&key);
+        true
+    } else {
+        map.insert(key, next);
+        false
+    }
+}
+
+fn clear_no_drop_streak(chat_id: i64, conv_id: &str) {
+    let mut map = match no_drop_streaks().lock() {
+        Ok(g) => g,
+        Err(p) => p.into_inner(),
+    };
+    map.remove(&(chat_id, conv_id.to_string()));
+}
+
+/// RAII guard keeping `chat_id`'s background compaction `CancellationToken` registered in
+/// [`SessionManager`] until both the idle timer and the in-flight `/compact` execution finish,
+/// so new user turns, `/cancel`, and daemon shutdown cancel running compactions cleanly.
+struct PendingBgCompactGuard {
+    session_mgr: Arc<SessionManager>,
+    chat_id: i64,
+    token_id: u64,
+}
+
+impl Drop for PendingBgCompactGuard {
+    fn drop(&mut self) {
+        self.session_mgr
+            .clear_pending_bg_compact_if_match(self.chat_id, self.token_id);
+    }
+}
 
 /// Computes the effective auto-compact context threshold after applying model-aware soft caps
 /// (`min(configured, cap)`: Claude `110_000`, GPT-OSS `80_000`, Gemini/default `configured`).
@@ -47,21 +108,26 @@ pub(crate) fn effective_compact_threshold(configured: u64, model: &str) -> u64 {
     }
 }
 
-fn default_sensitive_deny_paths() -> Vec<String> {
-    let mut paths = vec![
-        "~/.config/agygram/*".to_string(),
-        "~/.config/userbot/*".to_string(),
-        "~/.ssh/*".to_string(),
-    ];
-    if let Some(home) = dirs::home_dir() {
-        for rel in [".config/agygram/*", ".config/userbot/*", ".ssh/*"] {
-            let abs = home.join(rel).to_string_lossy().into_owned();
-            if !paths.contains(&abs) {
-                paths.push(abs);
-            }
-        }
-    }
-    paths
+struct CompactExecutionPlan {
+    backend: ExecutorBackend,
+    model: String,
+    effort: String,
+    mode: String,
+    agent: String,
+    project: String,
+    workspace: String,
+    extra_dirs: Vec<String>,
+    sandbox: bool,
+    remote_agent: bool,
+    settings_json: Option<String>,
+    auto_compact_override_tokens: Option<u64>,
+}
+
+fn compact_plan_uses_warm_persistent(
+    has_idle: bool,
+    warm_profile: Option<&crate::executor::persistent::WorkerLaunchProfile>,
+) -> bool {
+    has_idle && warm_profile.is_some_and(|p| !p.disable_slash_commands)
 }
 
 /// Evaluates whether Tier-1 or Tier-2 idle-decay background compaction should be scheduled.
@@ -173,11 +239,16 @@ pub(crate) fn maybe_schedule_background_compact(
     );
 
     tokio::spawn(async move {
+        let _pending_guard = PendingBgCompactGuard {
+            session_mgr: session_mgr.clone(),
+            chat_id,
+            token_id,
+        };
+
         if !idle_delay.is_zero() {
             tokio::select! {
                 biased;
                 _ = cancel_token.cancelled() => {
-                    session_mgr.clear_pending_bg_compact_if_match(chat_id, token_id);
                     debug!(chat_id, "Cancelled pending silent background auto-compact timer");
                     return;
                 }
@@ -188,7 +259,6 @@ pub(crate) fn maybe_schedule_background_compact(
         let mut rescheduled_once = false;
         let (generation, session, exec_slot) = loop {
             if cancel_token.is_cancelled() {
-                session_mgr.clear_pending_bg_compact_if_match(chat_id, token_id);
                 return;
             }
 
@@ -205,13 +275,11 @@ pub(crate) fn maybe_schedule_background_compact(
             {
                 BgCompactAttempt::Started(gen_id, sess) => {
                     if let Some(slot) = session_mgr.try_acquire_exec_slot() {
-                        session_mgr.clear_pending_bg_compact_if_match(chat_id, token_id);
                         break (gen_id, sess, slot);
                     }
                     // Global exec slots busy: release without recording a failed compaction attempt.
                     session_mgr.release_turn(chat_id, gen_id).await;
                     if rescheduled_once {
-                        session_mgr.clear_pending_bg_compact_if_match(chat_id, token_id);
                         debug!(
                             chat_id,
                             "Skipped silent background auto-compact: global exec slots still busy after reschedule"
@@ -221,7 +289,6 @@ pub(crate) fn maybe_schedule_background_compact(
                 }
                 BgCompactAttempt::HostBusy => {
                     if rescheduled_once {
-                        session_mgr.clear_pending_bg_compact_if_match(chat_id, token_id);
                         debug!(
                             chat_id,
                             "Skipped silent background auto-compact: host still busy after reschedule"
@@ -230,7 +297,6 @@ pub(crate) fn maybe_schedule_background_compact(
                     }
                 }
                 BgCompactAttempt::Skipped => {
-                    session_mgr.clear_pending_bg_compact_if_match(chat_id, token_id);
                     debug!(
                         chat_id,
                         "Skipped silent background auto-compact: session preconditions no longer hold"
@@ -248,7 +314,6 @@ pub(crate) fn maybe_schedule_background_compact(
             tokio::select! {
                 biased;
                 _ = cancel_token.cancelled() => {
-                    session_mgr.clear_pending_bg_compact_if_match(chat_id, token_id);
                     debug!(chat_id, "Cancelled rescheduled silent background auto-compact timer");
                     return;
                 }
@@ -258,16 +323,57 @@ pub(crate) fn maybe_schedule_background_compact(
 
         let mut turn_guard = TurnGuard::new(session_mgr.clone(), chat_id, generation);
 
-        // Evict any warm persistent worker for this chat BEFORE spawning one-shot `Print` `/compact`
-        // so two `agy` processes never touch the same conversation simultaneously.
-        crate::executor::evict_chat_worker(chat_id).await;
-
         let workspace = session.get_valid_workspace();
-        let compact_model = sibling_model_for_effort(&session.model, Effort::Low)
-            .unwrap_or_else(|| session.model.clone());
-        let compact_effort = Effort::Low.as_str();
         let deny_paths = default_sensitive_deny_paths();
-        let settings_json = build_session_settings_json(Some(false), None, None, &deny_paths);
+        let has_idle = crate::executor::has_idle_worker(chat_id);
+        let warm_profile = if has_idle {
+            crate::executor::persistent::peek_idle_worker_profile(chat_id, &expected_conv_id)
+        } else {
+            None
+        };
+        let use_warm_persistent =
+            compact_plan_uses_warm_persistent(has_idle, warm_profile.as_ref());
+
+        let plan = if use_warm_persistent && let Some(profile) = warm_profile {
+            debug!(
+                chat_id,
+                conversation_id = %expected_conv_id,
+                "Reusing warm parked persistent worker for silent background /compact"
+            );
+            CompactExecutionPlan {
+                backend: ExecutorBackend::Persistent,
+                model: profile.model,
+                effort: profile.effort,
+                mode: profile.mode,
+                agent: profile.agent,
+                project: profile.project,
+                workspace: profile.workspace,
+                extra_dirs: profile.extra_dirs,
+                sandbox: profile.sandbox,
+                remote_agent: profile.remote_agent,
+                settings_json: profile.settings_json,
+                auto_compact_override_tokens: profile.auto_compact_override_tokens,
+            }
+        } else {
+            // Cold fallback: evict any incompatible warm worker for this chat before one-shot Print.
+            crate::executor::evict_chat_worker(chat_id).await;
+            let low_model = sibling_model_for_effort(&session.model, Effort::Low)
+                .unwrap_or_else(|| session.model.clone());
+            CompactExecutionPlan {
+                backend: ExecutorBackend::Print,
+                model: low_model,
+                effort: Effort::Low.as_str().to_string(),
+                mode: session.mode.clone(),
+                agent: session.agent.clone(),
+                project: session.project.clone(),
+                workspace,
+                extra_dirs: session.extra_dirs.clone(),
+                sandbox: session.sandbox,
+                remote_agent: session.remote_agent,
+                settings_json: build_session_settings_json(Some(false), None, None, &deny_paths),
+                auto_compact_override_tokens: None,
+            }
+        };
 
         let (stream_tx, mut stream_rx) = mpsc::channel::<StreamEvent>(64);
         let (pid_tx, pid_rx) = tokio::sync::oneshot::channel::<u32>();
@@ -277,19 +383,22 @@ pub(crate) fn maybe_schedule_background_compact(
             prompt: "/compact",
             conversation_id: Some(&expected_conv_id),
             is_first_turn: false,
-            workspace: &workspace,
-            extra_dirs: &session.extra_dirs,
-            model: &compact_model,
-            effort: compact_effort,
-            mode: &session.mode,
-            agent: &session.agent,
+            workspace: &plan.workspace,
+            extra_dirs: &plan.extra_dirs,
+            model: &plan.model,
+            effort: &plan.effort,
+            mode: &plan.mode,
+            agent: &plan.agent,
             system_prompt: "",
-            sandbox: session.sandbox,
-            project: &session.project,
-            settings_json,
+            sandbox: plan.sandbox,
+            project: &plan.project,
+            settings_json: plan.settings_json,
             json_schema: None,
-            remote_agent: session.remote_agent,
-            backend: ExecutorBackend::Print,
+            remote_agent: plan.remote_agent,
+            disable_slash_commands: false,
+            print_timeout_secs: Some(BG_COMPACT_PRINT_TIMEOUT_SECS),
+            auto_compact_override_tokens: plan.auto_compact_override_tokens,
+            backend: plan.backend,
         };
 
         let start = Instant::now();
@@ -299,7 +408,7 @@ pub(crate) fn maybe_schedule_background_compact(
             Some(pid_tx),
             BG_COMPACT_IDLE_TIMEOUT_SECS,
             BG_COMPACT_MAX_EXEC_SECS,
-            None,
+            Some(cancel_token.clone()),
         ));
 
         let session_mgr_pid = session_mgr.clone();
@@ -337,43 +446,83 @@ pub(crate) fn maybe_schedule_background_compact(
 
         match exec_res {
             Ok(res) => {
+                if res.status.eq_ignore_ascii_case("CANCELED") || cancel_token.is_cancelled() {
+                    debug!(
+                        chat_id,
+                        generation,
+                        tier = tier_label,
+                        elapsed_secs,
+                        "Silent background auto-compact cancelled cleanly; releasing turn without lockout"
+                    );
+                    session_mgr.release_turn(chat_id, generation).await;
+                    turn_guard.disarm();
+                    return;
+                }
+
                 let succeeded = res.status.eq_ignore_ascii_case("SUCCESS");
                 let saw_cp = stream_saw_checkpoint || res.saw_checkpoint;
                 let verified_compact =
                     saw_cp || (succeeded && res.context_tokens.is_some_and(|c| c < threshold));
-                session_mgr
-                    .finish_bg_compact(
-                        chat_id,
-                        generation,
-                        succeeded,
-                        res.context_tokens,
-                        saw_cp,
-                        threshold,
-                    )
-                    .await;
-                turn_guard.disarm();
                 if verified_compact {
+                    clear_no_drop_streak(chat_id, &expected_conv_id);
+                    session_mgr
+                        .finish_bg_compact(
+                            chat_id,
+                            generation,
+                            succeeded,
+                            res.context_tokens,
+                            saw_cp,
+                            threshold,
+                        )
+                        .await;
+                    turn_guard.disarm();
                     info!(
                         chat_id,
                         generation,
                         tier = tier_label,
+                        backend = plan.backend.as_str(),
                         conversation_id = %expected_conv_id,
-                        compact_model = %compact_model,
+                        compact_model = %plan.model,
                         pre_context_tokens,
                         post_context_tokens = ?res.context_tokens,
                         saw_checkpoint = saw_cp,
                         elapsed_secs,
                         "Silent background auto-compact completed"
                     );
-                } else {
+                } else if record_no_drop_should_backoff(chat_id, &expected_conv_id) {
+                    session_mgr
+                        .finish_bg_compact(
+                            chat_id,
+                            generation,
+                            false,
+                            res.context_tokens,
+                            false,
+                            threshold,
+                        )
+                        .await;
+                    turn_guard.disarm();
                     warn!(
                         chat_id,
                         generation,
                         tier = tier_label,
+                        backend = plan.backend.as_str(),
                         status = %res.status,
                         post_context_tokens = ?res.context_tokens,
                         elapsed_secs,
-                        "Silent background auto-compact ended without checkpoint or verified drop"
+                        "Silent background auto-compact ended repeatedly without checkpoint or verified drop; applying failure backoff"
+                    );
+                } else {
+                    session_mgr.release_turn(chat_id, generation).await;
+                    turn_guard.disarm();
+                    warn!(
+                        chat_id,
+                        generation,
+                        tier = tier_label,
+                        backend = plan.backend.as_str(),
+                        status = %res.status,
+                        post_context_tokens = ?res.context_tokens,
+                        elapsed_secs,
+                        "Silent background auto-compact ended without checkpoint or verified drop; allowing retry on next idle window"
                     );
                 }
             }
@@ -591,5 +740,51 @@ mod tests {
         let g_user = mgr.begin_turn(42).await.unwrap();
         assert!(!mgr.has_pending_bg_compact(42));
         mgr.release_turn(42, g_user).await;
+    }
+
+    #[test]
+    fn no_drop_retry_policy_allows_first_retry_then_applies_backoff() {
+        let chat_id = 77_001;
+        let conv_id = "conv-no-drop-test";
+        clear_no_drop_streak(chat_id, conv_id);
+
+        assert!(
+            !record_no_drop_should_backoff(chat_id, conv_id),
+            "first no-drop miss must allow retry on next eligible idle window"
+        );
+        assert!(
+            record_no_drop_should_backoff(chat_id, conv_id),
+            "second consecutive no-drop miss must apply failure backoff"
+        );
+        // After backoff reset, a fresh cycle starts cleanly again.
+        assert!(!record_no_drop_should_backoff(chat_id, conv_id));
+        clear_no_drop_streak(chat_id, conv_id);
+    }
+
+    #[test]
+    fn compact_plan_prefers_warm_persistent_only_when_slash_capable() {
+        let mut profile = crate::executor::persistent::WorkerLaunchProfile {
+            workspace: "/tmp".to_string(),
+            extra_dirs: Vec::new(),
+            model: "gemini-4-neon-high".to_string(),
+            effort: "high".to_string(),
+            mode: "accept-edits".to_string(),
+            agent: String::new(),
+            sandbox: false,
+            project: String::new(),
+            settings_json: None,
+            remote_agent: false,
+            disable_slash_commands: false,
+            auto_compact_override_tokens: None,
+        };
+        assert!(compact_plan_uses_warm_persistent(true, Some(&profile)));
+        assert!(!compact_plan_uses_warm_persistent(false, Some(&profile)));
+        assert!(!compact_plan_uses_warm_persistent(true, None));
+
+        profile.disable_slash_commands = true;
+        assert!(
+            !compact_plan_uses_warm_persistent(true, Some(&profile)),
+            "warm worker launched with --disable-slash-commands cannot run /compact"
+        );
     }
 }

@@ -177,6 +177,9 @@ pub struct ExecutionResult {
     pub saw_checkpoint: bool,
     pub duration_seconds: Option<f64>,
     pub detached: bool,
+    /// `true` when a stale `conversation "<id>" not found` error was automatically recovered
+    /// by retrying once as a fresh conversation.
+    pub conversation_reset: bool,
     pub finished_reason: Option<String>,
     pub structured_output: Option<serde_json::Value>,
 }

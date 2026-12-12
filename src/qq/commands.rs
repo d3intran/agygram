@@ -17,7 +17,7 @@ use crate::models::{
 };
 use crate::quota::{QuotaFetcher, QuotaOverview};
 use crate::session::{ChatSession, SessionManager, resolve_user_path};
-use crate::text::{looks_sensitive, truncate_chars};
+use crate::text::{levenshtein_distance, looks_sensitive, truncate_chars};
 use anyhow::Result;
 use std::borrow::Cow;
 use std::fmt::Write;
@@ -36,25 +36,179 @@ const NATIVE_AGY_SLASH_COMMANDS: &[&str] = &[
     "/compact",
 ];
 
+/// Canonical QQ slash commands used for Levenshtein typo suggestions.
+const KNOWN_QQ_COMMANDS: &[&str] = &[
+    "/start",
+    "/help",
+    "/panel",
+    "/status",
+    "/settings",
+    "/new",
+    "/reset",
+    "/clear",
+    "/compact",
+    "/resume",
+    "/history",
+    "/quota",
+    "/usage",
+    "/model",
+    "/models",
+    "/effort",
+    "/mode",
+    "/thinking",
+    "/remote",
+    "/agent",
+    "/agents",
+    "/sandbox",
+    "/project",
+    "/system",
+    "/workspace",
+    "/cd",
+    "/pwd",
+    "/dirs",
+    "/adddir",
+    "/add-dir",
+    "/cleardirs",
+    "/rm-dir",
+    "/file",
+    "/cancel",
+    "/stop",
+    "/voice",
+    "/skills",
+    "/rules",
+    "/nick",
+    "/whoami",
+    "/name",
+    "/id",
+    "/cleanup",
+    "/swarm",
+    "/goal",
+    "/plan",
+    "/grill-me",
+    "/schedule",
+    "/learn",
+    "/boost",
+];
+
 #[derive(Debug, PartialEq, Eq)]
 pub(crate) enum CommandOutcome<'a> {
     Handled,
     ExecutePrompt {
         prompt_text: Cow<'a, str>,
         voice_requested: bool,
+        raw_slash_command: bool,
     },
 }
 
 /// Returns `true` if `cmd` (with normalized lowercase leading `/`) requires QQ admin privileges
 /// when invoked inside a shared group session (`qq_group_session_mode = "group"`).
+///
+/// Regular group members keep read-only/personal commands (`/help`, `/status`, `/panel`,
+/// `/settings`, `/quota`, `/usage`, `/nick`, `/whoami`, `/id`, `/models`, `/agents`, `/skills`).
 #[must_use]
-pub(crate) fn requires_shared_group_admin(cmd: &str, arg: &str) -> bool {
-    match cmd {
-        "/file" | "/history" | "/resume" | "/rules" | "/cd" | "/adddir" | "/cleardirs"
-        | "/sandbox" | "/project" | "/remote" => true,
-        "/workspace" | "/system" => !arg.trim().is_empty(),
-        _ => false,
+pub(crate) fn requires_shared_group_admin(cmd: &str, _arg: &str) -> bool {
+    matches!(
+        cmd,
+        "/new"
+            | "/reset"
+            | "/clear"
+            | "/model"
+            | "/effort"
+            | "/mode"
+            | "/agent"
+            | "/voice"
+            | "/cancel"
+            | "/stop"
+            | "/cleanup"
+            | "/compact"
+            | "/file"
+            | "/resume"
+            | "/history"
+            | "/cd"
+            | "/workspace"
+            | "/rules"
+            | "/sandbox"
+            | "/remote"
+            | "/system"
+            | "/project"
+            | "/thinking"
+            | "/adddir"
+            | "/add-dir"
+            | "/cleardirs"
+            | "/rm-dir"
+            | "/dirs"
+            | "/pwd"
+            | "/swarm"
+            | "/schedule"
+            | "/update"
+    )
+}
+
+/// Finds the closest known QQ slash command within edit distance `<= 2` (or `<= 1` for very
+/// short `<= 3`-char commands to avoid noisy false matches like `/old` -> `/cd`).
+#[must_use]
+/// Optimal String Alignment (restricted Damerau-Levenshtein) distance counting adjacent
+/// character transpositions (`/modle` -> `/model`, `/vioce` -> `/voice`) as 1 edit.
+fn typo_edit_distance(a: &str, b: &str) -> usize {
+    let a_chars: Vec<char> = a.chars().collect();
+    let b_chars: Vec<char> = b.chars().collect();
+    let m = a_chars.len();
+    let n = b_chars.len();
+    if m == 0 {
+        return n;
     }
+    if n == 0 {
+        return m;
+    }
+    let mut dp = vec![vec![0usize; n + 1]; m + 1];
+    for (i, row) in dp.iter_mut().enumerate().take(m + 1) {
+        row[0] = i;
+    }
+    for (j, cell) in dp[0].iter_mut().enumerate().take(n + 1) {
+        *cell = j;
+    }
+    for i in 1..=m {
+        for j in 1..=n {
+            let cost = usize::from(a_chars[i - 1] != b_chars[j - 1]);
+            let mut best = (dp[i - 1][j] + 1)
+                .min(dp[i][j - 1] + 1)
+                .min(dp[i - 1][j - 1] + cost);
+            if i > 1
+                && j > 1
+                && a_chars[i - 1] == b_chars[j - 2]
+                && a_chars[i - 2] == b_chars[j - 1]
+            {
+                best = best.min(dp[i - 2][j - 2] + 1);
+            }
+            dp[i][j] = best;
+        }
+    }
+    dp[m][n]
+}
+
+pub(crate) fn suggest_qq_command(unknown_cmd: &str) -> Option<&'static str> {
+    let lower = unknown_cmd.trim().to_ascii_lowercase();
+    let input_name = lower.strip_prefix('/')?;
+    let input_len = input_name.chars().count();
+    if input_len < 2 {
+        return None;
+    }
+    let max_dist = if input_len <= 3 { 1 } else { 2 };
+
+    let mut best: Option<(usize, usize, &'static str)> = None;
+    for &candidate in KNOWN_QQ_COMMANDS {
+        let cand_name = candidate.trim_start_matches('/');
+        let dist = typo_edit_distance(input_name, cand_name)
+            .min(levenshtein_distance(input_name, cand_name));
+        let len_diff = input_len.abs_diff(cand_name.chars().count());
+        if dist > 0
+            && dist <= max_dist
+            && best.is_none_or(|(best_d, best_ld, _)| (dist, len_diff) < (best_d, best_ld))
+        {
+            best = Some((dist, len_diff, candidate));
+        }
+    }
+    best.map(|(_, _, cmd)| cmd)
 }
 
 pub(crate) async fn handle_sender_identity_command(
@@ -147,17 +301,19 @@ fn build_qq_help_text() -> String {
     format!(
         "🚀 **agygram QQ 机器人已就绪** (v{})\n\n\
         **🎛️ 控制板与会话：**\n\
-        • `/panel` 或 `/status` - 查看控制板、实时额度与快捷序号\n\
+        • `/panel` / `/status` / `/settings` - 查看控制板、实时额度与快捷序号\n\
         • `/new` / `/reset` / `/clear` - 中断任务并重置会话上下文\n\
         • `/compact [<侧重点>]` - 原生压缩上下文检查点 (CHECKPOINT)\n\
+        • `/cleanup` - 清理历史会话备份并回收 scratch 临时文件（管理员）\n\
         • `/resume [<ID>]` / `/history` - 查看或恢复历史会话\n\
         • `/nick [<称呼>|clear]` - 绑定群聊个人称呼（让 AI 在群里精准认识你）\n\
+        • `/id` - 查看当前用户 OpenID 与群 OpenID（用于配置白名单/管理员）\n\
         • `/quota` 或 `/usage` - 查询 Google Cloud 实时模型额度\n\
-        • `/cancel` - 中断当前排队或正在执行的任务\n\n\
+        • `/cancel` 或 `/stop` - 中断当前排队或正在执行的任务\n\n\
         **🤖 模型与执行参数：**\n\
         • `/model [<序号|名称|别名>]` - 切换模型 (如 `1`, `neon`, `h2`, `carbon`, `orch`, `opus`, `reset`)\n\
         • `/models` - 查看完整分组模型与序号列表\n\
-        • `/effort [<级别>]` - 思考力度 (`low` / `medium` / `high` / `xhigh` / `max`)\n\
+        • `/effort [<级别>]` - 思考力度 (`none` / `low` / `medium` / `high` / `xhigh` / `max`)\n\
         • `/mode [<模式>]` - 执行模式 (`auto` / `accept-edits` / `plan`)\n\
         • `/thinking [on|off|default]` - 控制思考过程展示\n\
         • `/remote [on|off|toggle]` - 开关云端远程代理 (`--remote-agent`)\n\
@@ -167,7 +323,7 @@ fn build_qq_help_text() -> String {
         • `/system [<Prompt>|clear]` - 设置或清空自定义提示词\n\n\
         **📂 工作区与文件：**\n\
         • `/workspace [<路径>]` - 查看或切换主目录 (兼容 `/cd`, `/pwd`, `/dirs`)\n\
-        • `/adddir <路径>` / `/cleardirs` - 添加或清空附加项目目录\n\
+        • `/adddir <路径>` / `/rm-dir <路径>` / `/cleardirs` - 管理附加项目目录\n\
         • `/file <路径>` - 发送工作区内图片/音视频/文件或文本预览\n\n\
         **🧩 生态与语音：**\n\
         • `/skills` / `/rules` - 查看 Antigravity 技能库与规则\n\
@@ -178,13 +334,19 @@ fn build_qq_help_text() -> String {
 }
 
 fn build_unknown_command_guide(cmd_raw: &str) -> String {
+    let header = match suggest_qq_command(cmd_raw) {
+        Some(suggestion) => {
+            format!("❓ 未识别的指令：`{cmd_raw}`，你是想输入 `{suggestion}` 吗？")
+        }
+        None => format!("❓ 未识别的指令：`{cmd_raw}`"),
+    };
     format!(
-        "❓ 未识别的指令：`{cmd_raw}`\n\n\
+        "{header}\n\n\
         常用指令速查：\n\
-        • `/panel` `/status` `/quota` — 控制板、状态与额度\n\
-        • `/new` `/compact` `/cancel` — 新建、压缩或中断任务\n\
+        • `/panel` `/status` `/settings` `/quota` — 控制板、状态与额度\n\
+        • `/new` `/compact` `/cleanup` `/cancel` `/stop` — 新建、压缩、清理或中断任务\n\
         • `/model` `/effort` `/mode` `/thinking` `/remote` — 模型与参数\n\
-        • `/nick` `/voice` `/skills` `/help` — 群聊称呼、语音、技能与完整帮助"
+        • `/nick` `/id` `/voice` `/skills` `/help` — 身份、语音、技能与完整帮助"
     )
 }
 
@@ -204,6 +366,7 @@ pub(crate) async fn handle_qq_command<'a>(
         return Ok(CommandOutcome::ExecutePrompt {
             prompt_text: Cow::Borrowed(content),
             voice_requested: false,
+            raw_slash_command: false,
         });
     }
 
@@ -243,9 +406,27 @@ pub(crate) async fn handle_qq_command<'a>(
             reply(client, target, msg_id, &build_qq_help_text()).await?;
             Ok(CommandOutcome::Handled)
         }
-        "/panel" | "/status" => {
+        "/panel" | "/status" | "/settings" => {
             info!(chat_id, cmd = %cmd, speaker = %speaker_tag, "Handled QQ command");
             handle_panel_command(client, config, session_mgr, target, chat_id, msg_id).await?;
+            Ok(CommandOutcome::Handled)
+        }
+        "/id" => {
+            info!(chat_id, cmd = "/id", speaker = %speaker_tag, "Handled QQ /id command");
+            let mut out = format!(
+                "🆔 **QQ 身份配置信息：**\n• 你的 OpenID (`openid`): `{}`",
+                meta.sender_openid
+            );
+            if let QqTarget::Group(group_openid) = target {
+                let _ = write!(out, "\n• 当前群 OpenID (`group_openid`): `{group_openid}`");
+            }
+            out.push_str("\n\n💡 可将上述 ID 填入 `config.toml` 的 `qq_allowed_openids` / `qq_admin_openids` / `qq_allowed_groups`。");
+            reply(client, target, msg_id, &out).await?;
+            Ok(CommandOutcome::Handled)
+        }
+        "/cleanup" => {
+            info!(chat_id, cmd = "/cleanup", speaker = %speaker_tag, "Handled QQ /cleanup command");
+            handle_cleanup_command(client, session_mgr, target, chat_id, msg_id).await?;
             Ok(CommandOutcome::Handled)
         }
         "/new" | "/reset" | "/clear" => {
@@ -276,7 +457,8 @@ pub(crate) async fn handle_qq_command<'a>(
         }
         "/resume" => {
             info!(chat_id, cmd = %cmd, speaker = %speaker_tag, has_arg = !arg.is_empty(), "Handled QQ /resume command");
-            handle_resume_command(client, session_mgr, target, chat_id, arg, msg_id).await?;
+            handle_resume_command(client, session_mgr, runtime, target, chat_id, arg, msg_id)
+                .await?;
             Ok(CommandOutcome::Handled)
         }
         "/history" => {
@@ -402,7 +584,7 @@ pub(crate) async fn handle_qq_command<'a>(
             reply(client, target, msg_id, &format_dirs_text(&session)).await?;
             Ok(CommandOutcome::Handled)
         }
-        "/adddir" => {
+        "/adddir" | "/add-dir" => {
             info!(chat_id, cmd = %cmd, speaker = %speaker_tag, has_arg = !arg.is_empty(), "Handled QQ /adddir command");
             if arg.is_empty() {
                 reply(
@@ -427,6 +609,31 @@ pub(crate) async fn handle_qq_command<'a>(
             }
             Ok(CommandOutcome::Handled)
         }
+        "/rm-dir" => {
+            info!(chat_id, cmd = "/rm-dir", speaker = %speaker_tag, has_arg = !arg.is_empty(), "Handled QQ /rm-dir command");
+            if arg.is_empty() {
+                reply(
+                    client,
+                    target,
+                    msg_id,
+                    "⚠️ 请提供要移除的附加目录路径，例如 `/rm-dir ~/repo`，或使用 `/cleardirs` 清空全部。",
+                )
+                .await?;
+            } else {
+                let session = session_mgr.get_or_create(chat_id).await;
+                let resolved = resolve_user_path(arg, &session.workspace);
+                let path_str = resolved.to_string_lossy().into_owned();
+                let removed = session_mgr.remove_extra_dir(chat_id, &path_str).await
+                    || session_mgr.remove_extra_dir(chat_id, arg).await;
+                let msg = if removed {
+                    format!("🧹 已移除附加工作目录：\n`{path_str}`")
+                } else {
+                    format!("ℹ️ 附加工作目录列表中未找到：`{path_str}`")
+                };
+                reply(client, target, msg_id, &msg).await?;
+            }
+            Ok(CommandOutcome::Handled)
+        }
         "/cleardirs" => {
             info!(chat_id, cmd = %cmd, speaker = %speaker_tag, "Handled QQ /cleardirs command");
             session_mgr.clear_extra_dirs(chat_id).await;
@@ -438,13 +645,13 @@ pub(crate) async fn handle_qq_command<'a>(
             handle_file_command(client, session_mgr, target, chat_id, arg, msg_id).await?;
             Ok(CommandOutcome::Handled)
         }
-        "/cancel" => {
+        "/cancel" | "/stop" => {
             let cancelled_turns = runtime.cancel_chat(chat_id);
             let (pid, was_running) = session_mgr.cancel_task(chat_id).await;
             let hit = was_running || cancelled_turns > 0;
             info!(
                 chat_id,
-                cmd = "/cancel",
+                cmd = %cmd,
                 speaker = %speaker_tag,
                 hit,
                 cancelled_turns,
@@ -484,6 +691,7 @@ pub(crate) async fn handle_qq_command<'a>(
                 return Ok(CommandOutcome::ExecutePrompt {
                     prompt_text: Cow::Borrowed(content),
                     voice_requested: false,
+                    raw_slash_command: true,
                 });
             }
 
@@ -503,6 +711,7 @@ pub(crate) async fn handle_qq_command<'a>(
                     return Ok(CommandOutcome::ExecutePrompt {
                         prompt_text: Cow::Borrowed(content),
                         voice_requested: false,
+                        raw_slash_command: true,
                     });
                 }
             }
@@ -828,12 +1037,85 @@ async fn handle_compact_command<'a>(
     Ok(CommandOutcome::ExecutePrompt {
         prompt_text: Cow::Owned(build_native_compact_prompt(arg)),
         voice_requested: false,
+        raw_slash_command: true,
     })
+}
+
+fn format_cleanup_bytes(bytes: u64) -> String {
+    if bytes >= 1024 * 1024 {
+        format!("{:.1} MB", bytes as f64 / (1024.0 * 1024.0))
+    } else if bytes >= 1024 {
+        format!("{:.1} KB", bytes as f64 / 1024.0)
+    } else {
+        format!("{bytes} B")
+    }
+}
+
+fn format_cleanup_summary(
+    compact_res: &Result<String>,
+    clean_res: &Result<String>,
+    removed_files: usize,
+    freed_bytes: u64,
+) -> String {
+    let compact_line = match compact_res {
+        Ok(out) => {
+            let trimmed = out.trim();
+            if trimmed.is_empty() {
+                "已完成".to_string()
+            } else {
+                truncate_chars(trimmed, 200).into_owned()
+            }
+        }
+        Err(err) => format!("失败 ({})", truncate_chars(&format!("{err:#}"), 120)),
+    };
+    let clean_line = match clean_res {
+        Ok(out) => {
+            let trimmed = out.trim();
+            if trimmed.is_empty() {
+                "已完成".to_string()
+            } else {
+                truncate_chars(trimmed, 200).into_owned()
+            }
+        }
+        Err(err) => format!("失败 ({})", truncate_chars(&format!("{err:#}"), 120)),
+    };
+    format!(
+        "🧹 **存储清理完成：**\n\
+        • 会话压缩 (`compact`): {compact_line}\n\
+        • 旧会话清理 (`30d / keep 20`): {clean_line}\n\
+        • `scratch/` 临时文件回收: 删除 {removed_files} 个文件，释放 {}",
+        format_cleanup_bytes(freed_bytes)
+    )
+}
+
+async fn handle_cleanup_command(
+    client: &QqClient,
+    session_mgr: &SessionManager,
+    target: QqTarget<'_>,
+    chat_id: i64,
+    msg_id: &str,
+) -> Result<()> {
+    let session = session_mgr.get_or_create(chat_id).await;
+    let workspace = session.get_valid_workspace();
+
+    let ((compact_res, clean_res), (removed_files, freed_bytes)) = tokio::join!(
+        async {
+            let compact = crate::executor::compact_agy_conversations().await;
+            let clean = crate::executor::clean_agy_conversations("30d", 20).await;
+            (compact, clean)
+        },
+        crate::qq::media::run_scratch_gc_now(&workspace),
+    );
+
+    let summary = format_cleanup_summary(&compact_res, &clean_res, removed_files, freed_bytes);
+    reply(client, target, msg_id, &summary).await?;
+    Ok(())
 }
 
 async fn handle_resume_command(
     client: &QqClient,
     session_mgr: &SessionManager,
+    runtime: &QqRuntime,
     target: QqTarget<'_>,
     chat_id: i64,
     arg: &str,
@@ -842,6 +1124,8 @@ async fn handle_resume_command(
     if arg.is_empty() {
         let recents = AgyExecutor::list_recent_conversations(8).await;
         if recents.is_empty() {
+            runtime.cancel_chat(chat_id);
+            session_mgr.cancel_task(chat_id).await;
             session_mgr.resume_conversation(chat_id, None).await;
             reply(
                 client,
@@ -880,6 +1164,8 @@ async fn handle_resume_command(
         return Ok(());
     }
 
+    runtime.cancel_chat(chat_id);
+    session_mgr.cancel_task(chat_id).await;
     session_mgr
         .resume_conversation(chat_id, Some(arg.to_string()))
         .await;
@@ -1013,7 +1299,7 @@ async fn handle_effort_command(
             target,
             msg_id,
             &format!(
-                "⚡ 当前思考力度: `{}`（QQ 默认: `{}`）\n可选: `low`, `medium`, `high`, `xhigh`, `max`",
+                "⚡ 当前思考力度: `{}`（QQ 默认: `{}`）\n可选: `none`, `low`, `medium`, `high`, `xhigh`, `max`",
                 session.effort,
                 config.effective_qq_effort()
             ),
@@ -1027,7 +1313,7 @@ async fn handle_effort_command(
             client,
             target,
             msg_id,
-            "⚠️ 无效的思考力度。可选: `low`, `medium`, `high`, `xhigh`, `max`",
+            "⚠️ 无效的思考力度。可选: `none`, `low`, `medium`, `high`, `xhigh`, `max`",
         )
         .await?;
         return Ok(());
@@ -1642,6 +1928,7 @@ async fn handle_voice_command<'a>(
     Ok(CommandOutcome::ExecutePrompt {
         prompt_text: Cow::Borrowed(arg),
         voice_requested: true,
+        raw_slash_command: false,
     })
 }
 
@@ -1961,6 +2248,7 @@ mod tests {
             CommandOutcome::ExecutePrompt {
                 prompt_text: Cow::Owned("/compact api".to_string()),
                 voice_requested: false,
+                raw_slash_command: true,
             }
         );
 
@@ -1988,7 +2276,8 @@ mod tests {
             out,
             CommandOutcome::ExecutePrompt {
                 prompt_text: Cow::Borrowed("帮我总结一下"),
-                voice_requested: true
+                voice_requested: true,
+                raw_slash_command: false,
             }
         );
 
@@ -2025,7 +2314,8 @@ mod tests {
             out,
             CommandOutcome::ExecutePrompt {
                 prompt_text: Cow::Borrowed("/plan refactor qq"),
-                voice_requested: false
+                voice_requested: false,
+                raw_slash_command: true,
             }
         );
 
@@ -2223,18 +2513,39 @@ mod tests {
         };
 
         for blocked_cmd in [
+            "/new",
+            "/reset",
+            "/clear",
+            "/model opus",
+            "/effort low",
+            "/mode auto",
+            "/agent helper",
+            "/voice on",
+            "/cancel",
+            "/stop",
+            "/cleanup",
+            "/compact",
             "/file Cargo.toml",
             "/resume conv_123",
             "/history",
             "/rules",
             "/cd /tmp",
+            "/workspace",
             "/workspace /tmp",
+            "/system",
             "/system override",
             "/adddir /tmp",
+            "/add-dir /tmp",
             "/cleardirs",
+            "/rm-dir /tmp",
+            "/dirs",
             "/sandbox on",
             "/project foo",
             "/remote on",
+            "/thinking on",
+            "/swarm test",
+            "/schedule test",
+            "/update",
         ] {
             let out = handle_qq_command(
                 &client,
@@ -2255,13 +2566,56 @@ mod tests {
         assert!(!mgr.get_or_create(chat_id).await.sandbox);
         assert_eq!(mgr.get_or_create(chat_id).await.conversation_id, None);
 
-        // Read-only /workspace without mutation arg is allowed for guests.
-        assert!(!requires_shared_group_admin("/workspace", ""));
-        assert!(requires_shared_group_admin("/workspace", "/tmp"));
-        assert!(!requires_shared_group_admin("/system", ""));
-        assert!(requires_shared_group_admin("/system", "custom"));
+        // Read-only/personal commands stay allowed for regular group members.
+        for allowed_cmd in [
+            "/help",
+            "/status",
+            "/panel",
+            "/settings",
+            "/quota",
+            "/nick",
+            "/id",
+        ] {
+            assert!(
+                !requires_shared_group_admin(allowed_cmd, ""),
+                "{allowed_cmd} must remain allowed for regular group members"
+            );
+        }
+        assert!(requires_shared_group_admin("/workspace", ""));
+        assert!(requires_shared_group_admin("/system", ""));
+        assert!(requires_shared_group_admin("/dirs", ""));
 
-        // Admin CAN run `/resume conv_admin` and `/remote on`.
+        // Regular group member CAN run `/id` and `/settings`.
+        handle_qq_command(
+            &client,
+            &cfg,
+            &mgr,
+            &runtime,
+            target,
+            chat_id,
+            "/id",
+            "m_guest_id",
+            guest_meta,
+        )
+        .await
+        .unwrap();
+        handle_qq_command(
+            &client,
+            &cfg,
+            &mgr,
+            &runtime,
+            target,
+            chat_id,
+            "/settings",
+            "m_guest_settings",
+            guest_meta,
+        )
+        .await
+        .unwrap();
+
+        // Admin CAN run `/resume conv_admin` (cancelling any active turn first) and `/remote on`.
+        let _active_gen = mgr.begin_turn(chat_id).await.unwrap();
+        let (_guard, active_cancel) = runtime.register_turn(chat_id);
         handle_qq_command(
             &client,
             &cfg,
@@ -2275,6 +2629,11 @@ mod tests {
         )
         .await
         .unwrap();
+        assert!(
+            active_cancel.is_cancelled(),
+            "/resume must cancel active in-flight turn before switching conversation_id"
+        );
+        assert!(!mgr.is_running(chat_id).await);
         handle_qq_command(
             &client,
             &cfg,
@@ -2288,15 +2647,58 @@ mod tests {
         )
         .await
         .unwrap();
+        handle_qq_command(
+            &client,
+            &cfg,
+            &mgr,
+            &runtime,
+            target,
+            chat_id,
+            "/effort none",
+            "m_adm3",
+            admin_meta,
+        )
+        .await
+        .unwrap();
         let session = mgr.get_or_create(chat_id).await;
         assert_eq!(session.conversation_id.as_deref(), Some("conv_admin"));
         assert!(session.remote_agent);
+        assert_eq!(session.effort, "none");
 
         let sent = recorded.lock().unwrap().join("\n");
         assert!(sent.contains("权限不足"));
+        assert!(sent.contains("GUEST_OPENID"));
+        assert!(sent.contains("GRP_SHARED"));
 
         server.abort();
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn suggest_qq_command_catches_typos_within_edit_distance_2() {
+        assert_eq!(suggest_qq_command("/vioce"), Some("/voice"));
+        assert_eq!(suggest_qq_command("/modle"), Some("/model"));
+        assert_eq!(suggest_qq_command("/stauts"), Some("/status"));
+        assert_eq!(suggest_qq_command("/clenaup"), Some("/cleanup"));
+        assert_eq!(suggest_qq_command("/efort"), Some("/effort"));
+        assert_eq!(suggest_qq_command("/sotp"), Some("/stop"));
+        assert_eq!(suggest_qq_command("/old"), None);
+        assert_eq!(suggest_qq_command("/totallyunknown"), None);
+
+        let guide = build_unknown_command_guide("/vioce");
+        assert!(guide.contains("/vioce"));
+        assert!(guide.contains("你是想输入 `/voice` 吗？"));
+    }
+
+    #[test]
+    fn format_cleanup_summary_formats_cli_and_scratch_results() {
+        let ok_compact = Ok("compacted 3 conversations (saved 42 MB)".to_string());
+        let ok_clean = Ok("deleted 2 old conversations".to_string());
+        let summary = format_cleanup_summary(&ok_compact, &ok_clean, 7, 2 * 1024 * 1024);
+        assert!(summary.contains("compacted 3 conversations"));
+        assert!(summary.contains("deleted 2 old conversations"));
+        assert!(summary.contains("删除 7 个文件"));
+        assert!(summary.contains("2.0 MB"));
     }
 
     #[test]

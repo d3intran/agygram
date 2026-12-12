@@ -34,25 +34,7 @@ const MAX_STREAM_THINKING_BYTES: usize = MAX_STREAM_THINKING_CHARS * 4 + 256;
 
 const TG_PLAIN_LINK_HINT: &str =
     "聊天中提及本地文件用文件名或反引号即可，勿输出不可点击的 `file://` 链接。";
-
-/// Default sensitive paths denied via `agy --settings permissions.deny` so compromised prompts or
-/// tool runs cannot read production bot credentials or SSH keys.
-fn default_sensitive_deny_paths() -> Vec<String> {
-    let mut paths = vec![
-        "~/.config/agygram/*".to_string(),
-        "~/.config/userbot/*".to_string(),
-        "~/.ssh/*".to_string(),
-    ];
-    if let Some(home) = dirs::home_dir() {
-        for rel in [".config/agygram/*", ".config/userbot/*", ".ssh/*"] {
-            let abs = home.join(rel).to_string_lossy().into_owned();
-            if !paths.contains(&abs) {
-                paths.push(abs);
-            }
-        }
-    }
-    paths
-}
+const CONVERSATION_RESET_NOTICE: &str = "⚠️ 原会话已过期或被清理，已自动开启新会话继续回答。";
 
 /// Builds the Telegram turn system prompt, injecting the ~1.4 KB `WIDGET_PROMPT_GUIDE` ONLY when
 /// the turn actually asks for an interactive card/dashboard/quiz/mini-game.
@@ -945,13 +927,22 @@ async fn run_chat_turn(mut ctx: TurnTaskContext) -> ResponseResult<()> {
             resolve_telegram_turn_system_prompt(&ctx.session, wants_widget_guide, effective_use_acp)
         };
     let turn_start = std::time::Instant::now();
-    let deny_paths = default_sensitive_deny_paths();
+    let deny_paths = crate::executor::default_sensitive_deny_paths();
     let settings_json = crate::executor::build_session_settings_json(
         ctx.session.show_thinking,
         ctx.session.orchestrator_planner.as_deref(),
         ctx.session.orchestrator_executor.as_deref(),
         &deny_paths,
     );
+    let disable_slash_commands = !ctx.raw_slash_command && !starts_with_slash;
+    let auto_compact_override_tokens = (ctx.config.auto_compact_threshold_tokens > 0)
+        .then(|| {
+            crate::compaction::effective_compact_threshold(
+                ctx.config.auto_compact_threshold_tokens,
+                &ctx.session.model,
+            )
+        })
+        .filter(|&v| v > 0);
     let params = ExecutionParams {
         chat_id,
         prompt: &input_prompt,
@@ -970,6 +961,9 @@ async fn run_chat_turn(mut ctx: TurnTaskContext) -> ResponseResult<()> {
         json_schema: ctx.force_card_schema.then_some(widget::TG_CARD_JSON_SCHEMA),
         remote_agent: ctx.session.remote_agent,
         backend,
+        disable_slash_commands,
+        print_timeout_secs: None,
+        auto_compact_override_tokens,
     };
 
     let session_mgr_pid = ctx.session_mgr.clone();
@@ -1031,10 +1025,9 @@ async fn run_chat_turn(mut ctx: TurnTaskContext) -> ResponseResult<()> {
 
     let (exec_opt, render_outcome) = tokio::join!(exec_with_cancel, render_fut);
     pid_task.abort();
-    // Release the foreground concurrency slot immediately before post-processing / detached waits.
-    drop(exec_slot);
 
     let Some(exec_result) = exec_opt else {
+        drop(exec_slot);
         info!(
             chat_id,
             generation = ctx.generation,
@@ -1046,18 +1039,33 @@ async fn run_chat_turn(mut ctx: TurnTaskContext) -> ResponseResult<()> {
     match exec_result {
         Ok(res) => {
             let is_detached = res.detached;
+            if is_detached {
+                if let Some(permit) = exec_slot.into_permit() {
+                    crate::executor::attach_detached_permit(chat_id, permit);
+                }
+            } else {
+                drop(exec_slot);
+            }
+            let conversation_reset = res.conversation_reset;
             let saw_checkpoint = res.saw_checkpoint;
             let output_text = res.output.trim_end().to_string();
             let structured_output = res.structured_output;
             let usage_ref = res.usage.as_ref();
             let turn_duration = turn_start.elapsed().as_secs_f64();
-            let resolved_conv_id = res
-                .conversation_id
-                .as_deref()
-                .map(str::trim)
-                .filter(|s| !s.is_empty())
-                .map(str::to_string)
-                .or_else(|| ctx.session.conversation_id.clone());
+            let resolved_conv_id = if conversation_reset {
+                res.conversation_id
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .map(str::to_string)
+            } else {
+                res.conversation_id
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .map(str::to_string)
+                    .or_else(|| ctx.session.conversation_id.clone())
+            };
 
             if !res.status.eq_ignore_ascii_case("SUCCESS") {
                 warn!(
@@ -1097,7 +1105,7 @@ async fn run_chat_turn(mut ctx: TurnTaskContext) -> ResponseResult<()> {
                 .await;
             ctx.turn_guard.disarm();
 
-            let Some(post_session) = post_session_opt else {
+            let Some(mut post_session) = post_session_opt else {
                 info!(
                     chat_id,
                     generation = ctx.generation,
@@ -1105,6 +1113,18 @@ async fn run_chat_turn(mut ctx: TurnTaskContext) -> ResponseResult<()> {
                 );
                 return Ok(());
             };
+            if conversation_reset
+                && let Some(reset_sess) = ctx
+                    .session_mgr
+                    .record_conversation_auto_reset(
+                        chat_id,
+                        ctx.generation,
+                        resolved_conv_id.as_deref(),
+                    )
+                    .await
+            {
+                post_session = reset_sess;
+            }
             if ctx.turn_cancel.is_cancelled() {
                 info!(
                     chat_id,
@@ -1187,8 +1207,17 @@ async fn run_chat_turn(mut ctx: TurnTaskContext) -> ResponseResult<()> {
                 )
                 .await;
             let cleaned_output = cleaned_output.trim_end();
+            let display_output = if conversation_reset {
+                if cleaned_output.is_empty() {
+                    Cow::Borrowed(CONVERSATION_RESET_NOTICE)
+                } else {
+                    Cow::Owned(format!("{CONVERSATION_RESET_NOTICE}\n\n{cleaned_output}"))
+                }
+            } else {
+                Cow::Borrowed(cleaned_output)
+            };
 
-            let formatted_html = TelegramFormatter::to_telegram_html(cleaned_output);
+            let formatted_html = TelegramFormatter::to_telegram_html(display_output.as_ref());
             let chunks = TelegramFormatter::split_html_chunks(&formatted_html, TELEGRAM_TEXT_LIMIT);
 
             // Spawn TTS without cloning when voice is disabled.
@@ -1318,6 +1347,7 @@ async fn run_chat_turn(mut ctx: TurnTaskContext) -> ResponseResult<()> {
             }
         }
         Err(err) => {
+            drop(exec_slot);
             error!(chat_id, error = ?err, "agy execution error");
             let error_html = format!(
                 "❌ <b>执行失败:</b>\n<pre><code>{}</code></pre>",

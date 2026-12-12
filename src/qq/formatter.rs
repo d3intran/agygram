@@ -74,6 +74,255 @@ impl QqFormatter {
     }
 }
 
+/// Unicode one-dot leader (`U+2024`) used to defang URLs for QQ Open Platform `msg_type=0`
+/// replies while keeping links readable for humans.
+const QQ_URL_DOT_LEADER: char = '\u{2024}';
+
+#[inline]
+fn is_url_body_char(c: char) -> bool {
+    c.is_ascii_alphanumeric()
+        || matches!(
+            c,
+            '-' | '.'
+                | '_'
+                | '~'
+                | ':'
+                | '/'
+                | '?'
+                | '#'
+                | '['
+                | ']'
+                | '@'
+                | '!'
+                | '$'
+                | '&'
+                | '\''
+                | '('
+                | ')'
+                | '*'
+                | '+'
+                | ','
+                | ';'
+                | '='
+                | '%'
+        )
+}
+
+fn trim_url_trailing_punct(mut token: &str) -> &str {
+    loop {
+        if let Some(stripped) = token.strip_suffix(['.', ',', ';', ':', '!', '?', '\'', '"']) {
+            token = stripped;
+            continue;
+        }
+        if let Some(stripped) = token.strip_suffix(')') {
+            let opens = stripped.bytes().filter(|&b| b == b'(').count();
+            let closes = stripped.bytes().filter(|&b| b == b')').count();
+            if closes >= opens {
+                token = stripped;
+                continue;
+            }
+        }
+        if let Some(stripped) = token.strip_suffix(']') {
+            let opens = stripped.bytes().filter(|&b| b == b'[').count();
+            let closes = stripped.bytes().filter(|&b| b == b']').count();
+            if closes >= opens {
+                token = stripped;
+                continue;
+            }
+        }
+        break;
+    }
+    token
+}
+
+#[inline]
+fn is_valid_host_label(label: &str) -> bool {
+    !label.is_empty()
+        && label.len() <= 63
+        && !label.starts_with('-')
+        && !label.ends_with('-')
+        && label
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b == b'-')
+}
+
+#[inline]
+fn is_common_domain_tld(tld_lower: &str) -> bool {
+    matches!(
+        tld_lower,
+        "com"
+            | "cn"
+            | "org"
+            | "net"
+            | "io"
+            | "ai"
+            | "dev"
+            | "app"
+            | "edu"
+            | "gov"
+            | "co"
+            | "me"
+            | "tv"
+            | "gg"
+            | "xyz"
+            | "info"
+            | "biz"
+            | "top"
+            | "vip"
+            | "icu"
+            | "club"
+            | "site"
+            | "online"
+            | "tech"
+            | "store"
+            | "cloud"
+            | "pro"
+            | "uk"
+            | "jp"
+            | "kr"
+            | "de"
+            | "fr"
+            | "ca"
+            | "au"
+            | "ru"
+            | "hk"
+            | "tw"
+            | "sg"
+            | "eu"
+            | "us"
+            | "in"
+            | "br"
+            | "nl"
+            | "se"
+            | "ch"
+            | "it"
+            | "es"
+            | "im"
+            | "to"
+            | "ly"
+            | "be"
+            | "gl"
+            | "so"
+            | "fm"
+            | "am"
+            | "la"
+            | "ac"
+            | "vc"
+    )
+}
+
+fn looks_like_bare_domain_token(token: &str) -> bool {
+    let host = token.split(['/', '?', '#', ':']).next().unwrap_or("");
+    if !host.contains('.') {
+        return false;
+    }
+    let labels: Vec<&str> = host.split('.').collect();
+    if labels.len() < 2 || !labels.iter().all(|l| is_valid_host_label(l)) {
+        return false;
+    }
+    let tld = *labels.last().unwrap_or(&"");
+    if labels[0].eq_ignore_ascii_case("www") {
+        return (2..=12).contains(&tld.len()) && tld.bytes().all(|b| b.is_ascii_alphabetic());
+    }
+    let has_alpha_label = labels[..labels.len() - 1]
+        .iter()
+        .any(|l| l.bytes().any(|b| b.is_ascii_alphabetic()));
+    has_alpha_label && is_common_domain_tld(&tld.to_ascii_lowercase())
+}
+
+fn push_defanged_token(token: &str, out: &mut String) {
+    for c in token.chars() {
+        if c == '.' {
+            out.push(QQ_URL_DOT_LEADER);
+        } else {
+            out.push(c);
+        }
+    }
+}
+
+/// Defangs HTTP/HTTPS URLs and bare `domain.tld[/path]` tokens by stripping `http://` / `https://`
+/// and replacing dots with the Unicode one-dot leader (`․`, U+2024) so QQ Open Platform `msg_type=0`
+/// accepts the reply while keeping links human-readable. Preserves version numbers and local source
+/// filenames (`v1.9.0`, `src/qq/client.rs`, `Cargo.toml`, `scratch/reply-123.md`).
+#[must_use]
+pub(crate) fn defang_qq_urls(text: &str) -> String {
+    let mut out = String::with_capacity(text.len());
+    let bytes = text.as_bytes();
+    let mut i = 0usize;
+    let mut prev_char: Option<char> = None;
+
+    while i < bytes.len() {
+        let rest = &text[i..];
+
+        // 1. Explicit `https://` or `http://` URLs (ASCII case-insensitive, byte-safe for UTF-8).
+        let scheme_len = if rest
+            .as_bytes()
+            .get(..8)
+            .is_some_and(|prefix| prefix.eq_ignore_ascii_case(b"https://"))
+        {
+            Some(8usize)
+        } else if rest
+            .as_bytes()
+            .get(..7)
+            .is_some_and(|prefix| prefix.eq_ignore_ascii_case(b"http://"))
+        {
+            Some(7usize)
+        } else {
+            None
+        };
+
+        if let Some(slen) = scheme_len {
+            let after = &rest[slen..];
+            let mut raw_end = 0usize;
+            for (idx, c) in after.char_indices() {
+                if is_url_body_char(c) {
+                    raw_end = idx + c.len_utf8();
+                } else {
+                    break;
+                }
+            }
+            let body = trim_url_trailing_punct(&after[..raw_end]);
+            if !body.is_empty() {
+                push_defanged_token(body, &mut out);
+                prev_char = body.chars().last();
+                i += slen + body.len();
+                continue;
+            }
+        }
+
+        // 2. Bare `domain.tld` or `domain.tld/path` at a clean token boundary.
+        let at_boundary = prev_char.is_none_or(|c| {
+            !(c.is_ascii_alphanumeric() || matches!(c, '_' | '-' | '.' | '/' | '@' | ':'))
+        });
+        if at_boundary && bytes[i].is_ascii_alphanumeric() {
+            let mut raw_end = 0usize;
+            for (idx, c) in rest.char_indices() {
+                if is_url_body_char(c) {
+                    raw_end = idx + c.len_utf8();
+                } else {
+                    break;
+                }
+            }
+            let candidate = trim_url_trailing_punct(&rest[..raw_end]);
+            if looks_like_bare_domain_token(candidate) {
+                push_defanged_token(candidate, &mut out);
+                prev_char = candidate.chars().last();
+                i += candidate.len();
+                continue;
+            }
+        }
+
+        let Some(ch) = rest.chars().next() else {
+            break;
+        };
+        out.push(ch);
+        prev_char = Some(ch);
+        i += ch.len_utf8();
+    }
+
+    out
+}
+
 /// Converts raw model Markdown directly into clean QQ plain text (including compact box tables
 /// and wide card tables) in a single `parse_markdown` AST pass.
 #[must_use]
@@ -1661,5 +1910,29 @@ mod tests {
             assert!(chunk.chars().count() <= 10);
             assert!(chunk.len() <= 15);
         }
+    }
+
+    #[test]
+    fn test_defang_qq_urls_handles_schemes_bare_domains_and_preserves_code_and_versions() {
+        assert_eq!(
+            defang_qq_urls("查看 https://github.com/d3intran/agygram 详情"),
+            "查看 github\u{2024}com/d3intran/agygram 详情"
+        );
+        assert_eq!(
+            defang_qq_urls("接口 http://api.example.org:8080/v1/test?a=1. 结束"),
+            "接口 api\u{2024}example\u{2024}org:8080/v1/test?a=1. 结束"
+        );
+        assert_eq!(
+            defang_qq_urls("Wiki (https://en.wikipedia.org/wiki/Rust_(programming_language))"),
+            "Wiki (en\u{2024}wikipedia\u{2024}org/wiki/Rust_(programming_language))"
+        );
+        assert_eq!(
+            defang_qq_urls("官网 github.com/d3intran/agygram 与 www.rust-lang.org"),
+            "官网 github\u{2024}com/d3intran/agygram 与 www\u{2024}rust-lang\u{2024}org"
+        );
+
+        // Local files, source extensions, and version numbers must remain untouched.
+        let safe = "版本 v1.9.0，查看 src/qq/client.rs、Cargo.toml、update-agygram.sh 和 scratch/reply-123.md";
+        assert_eq!(defang_qq_urls(safe), safe);
     }
 }

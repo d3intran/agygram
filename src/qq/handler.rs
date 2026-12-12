@@ -29,24 +29,31 @@ use crate::session::{
 };
 use anyhow::Result;
 use std::fmt::Write;
-use std::path::{Path, PathBuf};
+use std::path::{Component, Path, PathBuf};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
+use tokio::io::AsyncReadExt as _;
 use tokio::sync::mpsc;
 use tokio_util::sync::CancellationToken;
 use tracing::{error, info, warn};
 
-const TURN_QUEUE_TIMEOUT: Duration = Duration::from_secs(120);
+const TURN_QUEUE_TIMEOUT: Duration = Duration::from_secs(240);
 const QQ_INTERRUPT_GRACE_SECS: u64 = 6;
 /// Fallback manual hint threshold when `auto_compact_threshold_tokens == 0` (true single-step context).
 const MANUAL_COMPACT_HINT_THRESHOLD: u64 = 380_000;
+/// Maximum bytes read from `config.qq_group_memory_file` when auto-injecting on first turn.
+const MAX_QQ_GROUP_MEMORY_BYTES: usize = 8 * 1024;
+const PENDING_CANCEL_NOTICE: &str =
+    "上轮回复在送达前已被 /cancel 取消，用户未看到上轮输出，请直接重新回答";
+const CONVERSATION_RESET_NOTICE: &str = "⚠️ 原会话已过期或被清理，已自动开启新会话继续回答。";
 
 /// QQ is a chat surface, not a document reader: default to short answers, readable Unicode math,
-/// bounded tool usage, and no non-clickable `file://` links.
+/// bounded tool usage, direct `read_file` media inspection, and no non-clickable `file://` links.
 const QQ_DEFAULT_SYSTEM_PROMPT: &str = "\
 QQ 聊天对话规范：\n\
 - 先结论后要点，默认 ≤300 字（明确要求详述时除外），不复述问题、不写客套/过程旁白。\n\
 - 日常问答 1–2 次工具收敛，不重复同类搜索/命令；多步调研委派 research 子代理返回精炼结论；异步子代理（如生图）启动后直接停手等回调，勿轮询。\n\
+- 遇到 `[Attached/Quoted File: ...]` 或 `[Attached/Quoted Image File: ...]`（尤其是图片、PDF）时，务必直接用 `read_file` 读取原文件，严禁仅凭文件名猜测或调用 `pdftotext`。\n\
 - 禁 LaTeX 源码（用 Unicode 如 ÷×≈≤≥≠±²√π→）；本地文件用文件名/反引号，禁 file:// 链接。";
 
 /// Voice turns are read by Fish Audio, which interprets inline `[bracket]` cues for delivery
@@ -248,22 +255,106 @@ fn effective_system_prompt(custom: &str, voice: bool, is_shared_group: bool) -> 
     prompt
 }
 
+/// Loads up to ~8 KB from `config.qq_group_memory_file` (resolved against `workspace`) if it
+/// exists and passes path-safety checks (non-hidden, non-sensitive regular file outside system dirs).
+async fn load_qq_group_memory_excerpt(config: &Config, workspace: &str) -> Option<String> {
+    let raw_path = config
+        .qq_group_memory_file
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())?;
+    if crate::text::looks_sensitive(raw_path) {
+        warn!(
+            path = raw_path,
+            "Refusing to auto-inject sensitive qq_group_memory_file"
+        );
+        return None;
+    }
+
+    let candidate = crate::session::resolve_user_path(raw_path, workspace);
+    let resolved = tokio::fs::canonicalize(&candidate).await.ok()?;
+    let meta = tokio::fs::metadata(&resolved).await.ok()?;
+    if !meta.is_file() {
+        return None;
+    }
+
+    let resolved_str = resolved.to_string_lossy();
+    let has_hidden = resolved.components().any(|comp| match comp {
+        Component::Normal(seg) => seg.to_str().is_some_and(|s| s.starts_with('.')),
+        _ => false,
+    });
+    let in_system_dir = ["/etc", "/proc", "/sys", "/dev"]
+        .iter()
+        .any(|prefix| resolved.starts_with(prefix));
+    if has_hidden || in_system_dir || crate::text::looks_sensitive(&resolved_str) {
+        warn!(
+            path = %resolved.display(),
+            "Refusing to auto-inject unsafe qq_group_memory_file"
+        );
+        return None;
+    }
+
+    let file = tokio::fs::File::open(&resolved).await.ok()?;
+    let mut buf = Vec::with_capacity((meta.len() as usize).min(MAX_QQ_GROUP_MEMORY_BYTES));
+    file.take(MAX_QQ_GROUP_MEMORY_BYTES as u64)
+        .read_to_end(&mut buf)
+        .await
+        .ok()?;
+
+    let valid_text = match std::str::from_utf8(&buf) {
+        Ok(s) => s.to_string(),
+        Err(err) => {
+            // If the 8 KB byte cap split a multi-byte UTF-8 sequence at the tail, keep the clean prefix.
+            if err.error_len().is_none() {
+                std::str::from_utf8(&buf[..err.valid_up_to()])
+                    .unwrap_or_default()
+                    .to_string()
+            } else {
+                String::from_utf8_lossy(&buf).into_owned()
+            }
+        }
+    };
+    let trimmed = valid_text.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+
+    let mut excerpt = trimmed.to_string();
+    if meta.len() > MAX_QQ_GROUP_MEMORY_BYTES as u64 {
+        excerpt.push_str("\n…（记忆文件已截断至前 8 KB，如需完整内容请用 `read_file` 读取）");
+    }
+    Some(excerpt)
+}
+
 /// Resolves `(system_prompt, injected_base_hash, injected_voice_guide)` for this turn.
 /// In `persistent` and `print` modes, static QQ base instructions and `QQ_VOICE_STYLE_PROMPT`
 /// are each injected at most once per compaction epoch (re-injected on first turn, after
-/// `CHECKPOINT`, or when custom prompt / shared-group mode changes).
+/// `CHECKPOINT`, or when custom prompt / shared-group mode changes). Optional `group_memory`
+/// is appended whenever base instructions are injected so `/new` or compaction never causes
+/// persona amnesia.
 fn resolve_qq_turn_system_prompt(
     session: &ChatSession,
     should_send_voice: bool,
     is_shared_group: bool,
     use_acp: bool,
+    group_memory: Option<&str>,
 ) -> (String, Option<u64>, bool) {
     let base_prompt = effective_system_prompt(&session.system_prompt, false, is_shared_group);
     let base_hash = hash_system_prompt(&base_prompt);
 
+    let append_group_memory = |mut prompt: String| -> String {
+        if let Some(mem) = group_memory.map(str::trim).filter(|s| !s.is_empty()) {
+            let _ = write!(prompt, "\n\n[QQ 群长期记忆]\n{mem}\n[/QQ 群长期记忆]");
+        }
+        prompt
+    };
+
     if use_acp {
-        let full =
-            effective_system_prompt(&session.system_prompt, should_send_voice, is_shared_group);
+        let full = append_group_memory(effective_system_prompt(
+            &session.system_prompt,
+            should_send_voice,
+            is_shared_group,
+        ));
         return (full, Some(base_hash), should_send_voice);
     }
 
@@ -271,8 +362,11 @@ fn resolve_qq_turn_system_prompt(
     let needs_full_voice = should_send_voice && (needs_base || !session.last_voice_guide_injected);
 
     if needs_base {
-        let full =
-            effective_system_prompt(&session.system_prompt, needs_full_voice, is_shared_group);
+        let full = append_group_memory(effective_system_prompt(
+            &session.system_prompt,
+            needs_full_voice,
+            is_shared_group,
+        ));
         (full, Some(base_hash), needs_full_voice)
     } else if needs_full_voice {
         (QQ_VOICE_STYLE_PROMPT.to_string(), None, true)
@@ -282,31 +376,6 @@ fn resolve_qq_turn_system_prompt(
     } else {
         (String::new(), None, false)
     }
-}
-
-fn default_sensitive_deny_paths() -> Vec<String> {
-    let mut paths = vec![
-        Config::get_config_dir()
-            .join("*")
-            .to_string_lossy()
-            .into_owned(),
-    ];
-    if let Some(home) = dirs::home_dir() {
-        paths.push(
-            home.join(".config/agygram/*")
-                .to_string_lossy()
-                .into_owned(),
-        );
-        paths.push(
-            home.join(".config/userbot/*")
-                .to_string_lossy()
-                .into_owned(),
-        );
-        paths.push(home.join(".ssh/*").to_string_lossy().into_owned());
-    }
-    paths.sort();
-    paths.dedup();
-    paths
 }
 
 #[inline]
@@ -325,6 +394,7 @@ fn assemble_qq_turn_prompt(
     is_shared_group: bool,
     quote_block: &str,
     attachment_note: &str,
+    pending_cancel_notice: bool,
 ) -> String {
     let trimmed_prompt = prompt_text.trim_start();
     if is_native_compact_prompt(trimmed_prompt) {
@@ -332,11 +402,14 @@ fn assemble_qq_turn_prompt(
     }
 
     let mut prompt_owned =
-        String::with_capacity(quote_block.len() + attachment_note.len() + prompt_text.len() + 64);
+        String::with_capacity(quote_block.len() + attachment_note.len() + prompt_text.len() + 128);
 
     if trimmed_prompt.starts_with('/') {
         prompt_owned.push_str(trimmed_prompt);
-        let has_context = is_shared_group || !quote_block.is_empty() || !attachment_note.is_empty();
+        let has_context = is_shared_group
+            || !quote_block.is_empty()
+            || !attachment_note.is_empty()
+            || pending_cancel_notice;
         if has_context {
             prompt_owned.push_str("\n\n");
             if is_shared_group {
@@ -345,6 +418,9 @@ fn assemble_qq_turn_prompt(
                     "{}",
                     context::format_speaker_tag(speaker_label)
                 );
+            }
+            if pending_cancel_notice {
+                let _ = writeln!(prompt_owned, "[系统提示: {PENDING_CANCEL_NOTICE}]");
             }
             if !quote_block.is_empty() {
                 prompt_owned.push_str(quote_block);
@@ -362,6 +438,9 @@ fn assemble_qq_turn_prompt(
             "{}",
             context::format_speaker_tag(speaker_label)
         );
+    }
+    if pending_cancel_notice {
+        let _ = writeln!(prompt_owned, "[系统提示: {PENDING_CANCEL_NOTICE}]");
     }
     if !quote_block.is_empty() {
         prompt_owned.push_str(quote_block);
@@ -446,6 +525,7 @@ async fn process_message(
         CommandOutcome::ExecutePrompt {
             prompt_text,
             voice_requested,
+            raw_slash_command,
         } => {
             Box::pin(execute_qq_prompt(
                 client,
@@ -456,6 +536,7 @@ async fn process_message(
                 chat_id,
                 prompt_text.as_ref(),
                 voice_requested,
+                raw_slash_command,
                 msg_id,
                 attachments,
                 meta,
@@ -551,10 +632,30 @@ async fn execute_qq_prompt(
     chat_id: i64,
     prompt_text: &str,
     voice_requested: bool,
+    raw_slash_command: bool,
     msg_id: &str,
     attachments: &[MessageAttachment],
     meta: IncomingMeta<'_>,
 ) -> Result<()> {
+    let scope_key = target.scope_key();
+    let speaker_label = if meta.is_group {
+        context::format_group_speaker(meta.sender_openid)
+    } else {
+        format!("用户 {}", context::member_short_tag(meta.sender_openid))
+    };
+
+    // Record the inbound message IMMEDIATELY upon receipt (before waiting for the turn queue or
+    // downloading media) so concurrent quote-replies referencing this message always resolve.
+    context::record_message(
+        &scope_key,
+        Some(msg_id),
+        meta.msg_idx(),
+        speaker_label.clone(),
+        prompt_text,
+        Vec::new(),
+        attachments.to_vec(),
+    );
+
     let (cancel_guard, turn_cancel) = runtime.register_turn(chat_id);
     let queue_start = Instant::now();
 
@@ -632,13 +733,6 @@ async fn execute_qq_prompt(
     let mut artifact_roots = vec![PathBuf::from(&workspace), scratch_dir.clone()];
     artifact_roots.extend(session.extra_dirs.iter().map(PathBuf::from));
 
-    let scope_key = target.scope_key();
-    let speaker_label = if meta.is_group {
-        context::format_group_speaker(meta.sender_openid)
-    } else {
-        format!("用户 {}", context::member_short_tag(meta.sender_openid))
-    };
-
     // Download inbound attachments and resolve any quoted message/media concurrently,
     // aborting immediately if `/cancel` or `/new` cancels this chat turn.
     let fetch_pair = tokio::select! {
@@ -673,16 +767,15 @@ async fn execute_qq_prompt(
     };
     let ((attachment_note, saved_paths, failed_attachments), quote_block) = fetch_pair;
 
-    // Record the current inbound turn into the ring buffer so later quote-replies to it succeed.
-    context::record_message(
-        &scope_key,
-        Some(msg_id),
-        meta.msg_idx(),
-        speaker_label.clone(),
-        prompt_text,
-        saved_paths,
-        attachments.to_vec(),
-    );
+    // Attach downloaded local paths onto the already-cached inbound message entry.
+    if !saved_paths.is_empty() {
+        context::attach_local_files_to_cached_message(
+            &scope_key,
+            Some(msg_id),
+            meta.msg_idx(),
+            saved_paths,
+        );
+    }
 
     if turn_cancel.is_cancelled() {
         info!(
@@ -726,14 +819,25 @@ async fn execute_qq_prompt(
     let is_compact_turn = is_native_compact_prompt(prompt_text);
     let backend = config.executor_backend_enum();
     let effective_use_acp = will_use_acp(backend, false, session.remote_agent);
+    let pending_cancel_notice =
+        !is_compact_turn && session_mgr.take_pending_cancel_notice(chat_id).await;
     let prompt_owned = assemble_qq_turn_prompt(
         prompt_text,
         &speaker_label,
         meta.is_shared_group,
         &quote_block,
         &attachment_note,
+        pending_cancel_notice,
     );
     let input_chars = prompt_owned.len();
+    let group_memory_excerpt = if meta.is_group
+        && !is_compact_turn
+        && (session.is_first_turn || session.last_system_prompt_hash.is_none() || effective_use_acp)
+    {
+        load_qq_group_memory_excerpt(&config, &workspace).await
+    } else {
+        None
+    };
     let (system_prompt, injected_system_prompt_hash, injected_voice_guide) = if is_compact_turn {
         (String::new(), None, false)
     } else {
@@ -742,15 +846,25 @@ async fn execute_qq_prompt(
             should_send_voice,
             meta.is_shared_group,
             effective_use_acp,
+            group_memory_excerpt.as_deref(),
         )
     };
-    let deny_paths = default_sensitive_deny_paths();
+    let deny_paths = crate::executor::default_sensitive_deny_paths();
     let settings_json = build_session_settings_json(
         session.show_thinking,
         session.orchestrator_planner.as_deref(),
         session.orchestrator_executor.as_deref(),
         &deny_paths,
     );
+    let disable_slash_commands = !raw_slash_command;
+    let auto_compact_override_tokens = (config.auto_compact_threshold_tokens > 0)
+        .then(|| {
+            crate::compaction::effective_compact_threshold(
+                config.auto_compact_threshold_tokens,
+                &session.model,
+            )
+        })
+        .filter(|&v| v > 0);
 
     let (stream_tx, mut stream_rx) = mpsc::channel::<StreamEvent>(128);
     let (pid_tx, pid_rx) = tokio::sync::oneshot::channel::<u32>();
@@ -773,6 +887,9 @@ async fn execute_qq_prompt(
         json_schema: None,
         remote_agent: session.remote_agent,
         backend,
+        disable_slash_commands,
+        print_timeout_secs: None,
+        auto_compact_override_tokens,
     };
 
     let mut accumulated_text = String::with_capacity(2048);
@@ -918,13 +1035,12 @@ async fn execute_qq_prompt(
     };
 
     let (exec_opt, stream_rx) = tokio::join!(exec_with_cancel, ingest_fut);
-    // Release the global concurrency slot as soon as foreground execution finishes/detaches/cancels.
-    drop(exec_slot);
     // Always measure true single-turn wall-clock elapsed seconds (agy's result.duration_seconds
     // reports the entire multi-day conversation lifetime span).
     let turn_duration = start_time.elapsed().as_secs_f64();
 
     let Some(exec_res) = exec_opt else {
+        drop(exec_slot);
         info!(
             chat_id,
             generation,
@@ -942,6 +1058,15 @@ async fn execute_qq_prompt(
 
     match exec_res {
         Ok(res) => {
+            let is_detached = res.detached;
+            if is_detached {
+                if let Some(permit) = exec_slot.into_permit() {
+                    crate::executor::attach_detached_permit(chat_id, permit);
+                }
+            } else {
+                drop(exec_slot);
+            }
+
             if !res.status.eq_ignore_ascii_case("SUCCESS") {
                 warn!(
                     chat_id,
@@ -954,7 +1079,7 @@ async fn execute_qq_prompt(
                 );
             }
 
-            let is_detached = res.detached;
+            let conversation_reset = res.conversation_reset;
             let final_saw_checkpoint = saw_checkpoint || res.saw_checkpoint;
             let final_context_tokens = captured_context_tokens.or(res.context_tokens);
             let final_num_turns = captured_num_turns.or(res.num_turns);
@@ -969,11 +1094,20 @@ async fn execute_qq_prompt(
             };
             let trimmed_len = final_text.trim_end().len();
             final_text.truncate(trimmed_len);
+            if conversation_reset {
+                final_text = format!("{CONVERSATION_RESET_NOTICE}\n\n{final_text}");
+            }
 
-            let resolved_conv_id = captured_conv_id
-                .filter(|s| !s.trim().is_empty())
-                .or_else(|| res.conversation_id.filter(|s| !s.trim().is_empty()))
-                .or_else(|| session.conversation_id.clone());
+            let resolved_conv_id = if conversation_reset {
+                res.conversation_id
+                    .filter(|s| !s.trim().is_empty())
+                    .or_else(|| captured_conv_id.filter(|s| !s.trim().is_empty()))
+            } else {
+                captured_conv_id
+                    .filter(|s| !s.trim().is_empty())
+                    .or_else(|| res.conversation_id.filter(|s| !s.trim().is_empty()))
+                    .or_else(|| session.conversation_id.clone())
+            };
 
             let outcome = TurnOutcome {
                 conversation_id: resolved_conv_id.clone(),
@@ -996,7 +1130,7 @@ async fn execute_qq_prompt(
             let post_session_opt = session_mgr.finish_turn(chat_id, generation, outcome).await;
             turn_guard.disarm();
 
-            let Some(post_session) = post_session_opt else {
+            let Some(mut post_session) = post_session_opt else {
                 info!(
                     chat_id,
                     generation,
@@ -1013,6 +1147,18 @@ async fn execute_qq_prompt(
                 return Ok(());
             };
 
+            if conversation_reset
+                && let Some(reset_sess) = session_mgr
+                    .record_conversation_auto_reset(
+                        chat_id,
+                        generation,
+                        resolved_conv_id.as_deref(),
+                    )
+                    .await
+            {
+                post_session = reset_sess;
+            }
+
             if turn_cancel.is_cancelled() {
                 info!(
                     chat_id,
@@ -1020,6 +1166,7 @@ async fn execute_qq_prompt(
                     detached = is_detached,
                     "Dropping QQ turn output because turn was cancelled before delivery"
                 );
+                session_mgr.set_pending_cancel_notice(chat_id, true).await;
                 if is_detached {
                     session_mgr.clear_detached_pid(chat_id, generation).await;
                 }
@@ -1151,6 +1298,7 @@ async fn execute_qq_prompt(
             delivery_res.map(|_| ())
         }
         Err(err) => {
+            drop(exec_slot);
             error!(
                 chat_id,
                 generation,
@@ -1196,6 +1344,8 @@ mod tests {
         assert_eq!(effective_system_prompt("", false, false), expected);
         assert!(expected.contains("LaTeX"));
         assert!(expected.contains("file://"));
+        assert!(expected.contains("read_file"));
+        assert!(expected.contains("pdftotext"));
 
         let shared = effective_system_prompt("", false, true);
         assert!(shared.contains(QQ_GROUP_MULTIUSER_PROMPT));
@@ -1219,6 +1369,7 @@ mod tests {
             true,
             "[引用消息上下文]\n",
             "",
+            true,
         );
         assert_eq!(compact, "/compact focus on tests");
 
@@ -1228,13 +1379,19 @@ mod tests {
             true,
             "",
             "[Attached File: /tmp/a.txt]\n",
+            true,
         );
         assert!(plan.starts_with("/plan refactor qq"));
         assert!(plan.contains("[发言人: 阿杰(#A3F2)]"));
+        assert!(plan.contains(PENDING_CANCEL_NOTICE));
         assert!(plan.contains("[Attached File: /tmp/a.txt]"));
 
-        let normal = assemble_qq_turn_prompt("你好", "#A3F2", true, "", "");
+        let normal = assemble_qq_turn_prompt("你好", "#A3F2", true, "", "", false);
         assert_eq!(normal, "[发言人: #A3F2]\n你好");
+
+        let with_cancel = assemble_qq_turn_prompt("再答一次", "#A3F2", false, "", "", true);
+        assert!(with_cancel.contains(PENDING_CANCEL_NOTICE));
+        assert!(with_cancel.ends_with("再答一次"));
     }
 
     #[tokio::test]
@@ -1342,17 +1499,30 @@ mod tests {
         assert!(!will_use_acp(ExecutorBackend::Acp, false, true));
         assert!(will_use_acp(ExecutorBackend::Acp, false, false));
 
-        // Turn 1 (first turn): injects full base system prompt and returns its hash.
-        let (p1, h1, v1) = resolve_qq_turn_system_prompt(&session, false, true, false);
+        // Turn 1 (first turn): injects full base system prompt + group memory and returns base hash.
+        let (p1, h1, v1) = resolve_qq_turn_system_prompt(
+            &session,
+            false,
+            true,
+            false,
+            Some("群友：阿杰喜欢 Rust"),
+        );
         assert!(p1.contains(QQ_DEFAULT_SYSTEM_PROMPT));
         assert!(p1.contains(QQ_GROUP_MULTIUSER_PROMPT));
+        assert!(p1.contains("群友：阿杰喜欢 Rust"));
         assert!(!v1);
         let h1 = h1.expect("first turn returns base prompt hash");
 
-        // Follow-up turn with matching hash skips static base instructions completely.
+        // Follow-up turn with matching hash skips static base instructions and group memory completely.
         session.is_first_turn = false;
         session.last_system_prompt_hash = Some(h1);
-        let (p2, h2, v2) = resolve_qq_turn_system_prompt(&session, false, true, false);
+        let (p2, h2, v2) = resolve_qq_turn_system_prompt(
+            &session,
+            false,
+            true,
+            false,
+            Some("群友：阿杰喜欢 Rust"),
+        );
         assert!(
             p2.is_empty(),
             "follow-up turn must omit duplicate base prompt"
@@ -1363,7 +1533,7 @@ mod tests {
         // First `/voice on` turn in this epoch injects ONLY `QQ_VOICE_STYLE_PROMPT` once.
         session.voice_mode = true;
         let (p_voice1, h_voice1, v_voice1) =
-            resolve_qq_turn_system_prompt(&session, true, true, false);
+            resolve_qq_turn_system_prompt(&session, true, true, false, None);
         assert_eq!(p_voice1, QQ_VOICE_STYLE_PROMPT);
         assert_eq!(h_voice1, None);
         assert!(v_voice1);
@@ -1371,7 +1541,7 @@ mod tests {
         // Subsequent `/voice on` turns in the SAME compaction epoch inject nothing!
         session.last_voice_guide_injected = true;
         let (p_voice2, h_voice2, v_voice2) =
-            resolve_qq_turn_system_prompt(&session, true, true, false);
+            resolve_qq_turn_system_prompt(&session, true, true, false, None);
         assert!(
             p_voice2.is_empty(),
             "permanent voice_mode must not repeat QQ_VOICE_STYLE_PROMPT every turn"
@@ -1382,7 +1552,7 @@ mod tests {
         // One-shot `/voice <prompt>` when `voice_mode == false` after guide already injected emits short cue.
         session.voice_mode = false;
         let (p_oneshot, h_oneshot, v_oneshot) =
-            resolve_qq_turn_system_prompt(&session, true, true, false);
+            resolve_qq_turn_system_prompt(&session, true, true, false, None);
         assert_eq!(p_oneshot, QQ_VOICE_SHORT_CUE);
         assert_eq!(h_oneshot, None);
         assert!(!v_oneshot);
@@ -1393,11 +1563,67 @@ mod tests {
         session.last_system_prompt_hash = None;
         session.last_voice_guide_injected = false;
         let (p_after_cp, h_after_cp, v_after_cp) =
-            resolve_qq_turn_system_prompt(&session, true, true, false);
+            resolve_qq_turn_system_prompt(&session, true, true, false, None);
         assert!(p_after_cp.contains(QQ_DEFAULT_SYSTEM_PROMPT));
         assert!(p_after_cp.contains(QQ_VOICE_STYLE_PROMPT));
         assert_eq!(h_after_cp, Some(h1));
         assert!(v_after_cp);
+    }
+
+    #[tokio::test]
+    async fn test_load_qq_group_memory_excerpt_truncates_utf8_and_blocks_sensitive_files() {
+        let dir =
+            std::env::temp_dir().join(format!("agygram_qq_group_mem_test_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(dir.join(".ssh")).unwrap();
+
+        let mem_file = dir.join("qq-group-memory.md");
+        std::fs::write(&mem_file, "# 群记忆\n小助手设定：冷静简洁。\n").unwrap();
+
+        let huge_file = dir.join("huge-memory.md");
+        // Multi-byte UTF-8 repeating string exceeding 8 KB cap.
+        let huge_content = "记忆条目：测试多字节边界。\n".repeat(400);
+        assert!(huge_content.len() > MAX_QQ_GROUP_MEMORY_BYTES);
+        std::fs::write(&huge_file, &huge_content).unwrap();
+
+        let secret_file = dir.join(".ssh").join("id_rsa");
+        std::fs::write(&secret_file, "PRIVATE KEY").unwrap();
+        let dot_env = dir.join(".env");
+        std::fs::write(&dot_env, "API_KEY=secret").unwrap();
+
+        let ws = dir.to_string_lossy().into_owned();
+
+        let ok_cfg = Config {
+            qq_group_memory_file: Some("qq-group-memory.md".to_string()),
+            ..Config::default()
+        };
+        let excerpt = load_qq_group_memory_excerpt(&ok_cfg, &ws)
+            .await
+            .expect("normal memory file must load");
+        assert!(excerpt.contains("小助手设定"));
+
+        let huge_cfg = Config {
+            qq_group_memory_file: Some("huge-memory.md".to_string()),
+            ..Config::default()
+        };
+        let clipped = load_qq_group_memory_excerpt(&huge_cfg, &ws)
+            .await
+            .expect("oversized memory file must load truncated");
+        assert!(clipped.contains("已截断至前 8 KB"));
+        assert!(!clipped.contains('\u{FFFD}'));
+
+        for bad in [".ssh/id_rsa", ".env", "/etc/passwd", "nonexistent.md"] {
+            let bad_cfg = Config {
+                qq_group_memory_file: Some(bad.to_string()),
+                ..Config::default()
+            };
+            assert!(
+                load_qq_group_memory_excerpt(&bad_cfg, &ws).await.is_none(),
+                "must refuse or skip {bad}"
+            );
+        }
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[tokio::test]

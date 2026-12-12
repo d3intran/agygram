@@ -15,11 +15,15 @@ use super::protocol::{
     summarize_tool_parameters,
 };
 use super::watchdog::signal_process_tree;
-use super::{ExecutionParams, get_agy_path, resolve_extra_dirs};
+use super::{
+    ExecutionParams, default_sensitive_deny_paths, get_agy_path, is_conversation_not_found_error,
+    resolve_extra_dirs,
+};
 use anyhow::{Context, Result};
 use rustc_hash::FxHashMap;
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
+use std::path::{Component, Path, PathBuf};
 use std::process::Stdio;
 use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, OnceLock};
@@ -316,6 +320,40 @@ pub(crate) fn build_session_cancel_notification(session_id: &str) -> JsonRpcNoti
     }
 }
 
+#[must_use]
+pub(crate) fn build_session_set_model_request(
+    id: u64,
+    session_id: &str,
+    model_id: &str,
+) -> JsonRpcRequest {
+    JsonRpcRequest {
+        jsonrpc: "2.0".to_string(),
+        id,
+        method: "session/set_model".to_string(),
+        params: Some(json!({
+            "sessionId": session_id,
+            "modelId": model_id,
+        })),
+    }
+}
+
+#[must_use]
+pub(crate) fn build_session_set_mode_request(
+    id: u64,
+    session_id: &str,
+    mode_id: &str,
+) -> JsonRpcRequest {
+    JsonRpcRequest {
+        jsonrpc: "2.0".to_string(),
+        id,
+        method: "session/set_mode".to_string(),
+        params: Some(json!({
+            "sessionId": session_id,
+            "modeId": mode_id,
+        })),
+    }
+}
+
 // ---------------------------------------------------------------------------
 // Reverse Request Handler (Permissions & Elicitation Extension Point)
 // ---------------------------------------------------------------------------
@@ -325,6 +363,9 @@ pub(crate) fn build_session_cancel_notification(session_id: &str) -> JsonRpcNoti
 #[allow(dead_code)]
 pub(crate) enum ReverseRequestDecision {
     ApprovePermission {
+        option_id: Option<String>,
+    },
+    RejectPermission {
         option_id: Option<String>,
     },
     CancelPermission,
@@ -341,12 +382,169 @@ pub(crate) trait AcpReverseRequestHandler: Send + Sync {
     fn handle_request(&self, method: &str, params: &Value) -> ReverseRequestDecision;
 }
 
-/// Default headless handler: auto-approves permission prompts (preferring `allow_once`) and
-/// cleanly declines interactive elicitation forms so non-interactive turns never deadlock.
-#[derive(Debug, Default)]
-pub(crate) struct AutoApproveReverseHandler;
+fn normalize_lexical_path(path: &Path) -> PathBuf {
+    let mut out = PathBuf::new();
+    for comp in path.components() {
+        match comp {
+            Component::CurDir => {}
+            Component::ParentDir => {
+                if !out.pop() {
+                    out.push(comp.as_os_str());
+                }
+            }
+            other => out.push(other.as_os_str()),
+        }
+    }
+    out
+}
+
+fn expand_sensitive_pattern_to_prefix(raw: &str, home: Option<&Path>) -> Option<PathBuf> {
+    let mut trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    while let Some(stripped) = trimmed.strip_suffix("/*") {
+        trimmed = stripped;
+    }
+    if trimmed.len() > 1 {
+        trimmed = trimmed.trim_end_matches('/');
+    }
+    if trimmed.is_empty() {
+        return None;
+    }
+    let expanded = if let Some(rest) = trimmed.strip_prefix("~/") {
+        home.map_or_else(|| PathBuf::from(trimmed), |h| h.join(rest))
+    } else if trimmed == "~" {
+        home.map_or_else(|| PathBuf::from(trimmed), Path::to_path_buf)
+    } else {
+        PathBuf::from(trimmed)
+    };
+    Some(normalize_lexical_path(&expanded))
+}
+
+fn build_deny_prefixes(deny_paths: &[String], home: Option<&Path>) -> Vec<PathBuf> {
+    let mut prefixes = Vec::new();
+    for raw in deny_paths {
+        if let Some(lex) = expand_sensitive_pattern_to_prefix(raw, home) {
+            if !prefixes.contains(&lex) {
+                prefixes.push(lex.clone());
+            }
+            if let Ok(canon) = std::fs::canonicalize(&lex)
+                && !prefixes.contains(&canon)
+            {
+                prefixes.push(canon);
+            }
+        }
+    }
+    prefixes
+}
+
+fn candidate_path_is_denied(raw: &str, deny_prefixes: &[PathBuf], home: Option<&Path>) -> bool {
+    let cleaned = raw.trim().trim_matches(|c| matches!(c, '"' | '\'' | '`'));
+    if cleaned.is_empty() {
+        return false;
+    }
+    let expanded = if let Some(rest) = cleaned.strip_prefix("~/") {
+        home.map_or_else(|| PathBuf::from(cleaned), |h| h.join(rest))
+    } else if cleaned == "~" {
+        home.map_or_else(|| PathBuf::from(cleaned), Path::to_path_buf)
+    } else {
+        PathBuf::from(cleaned)
+    };
+    let lexical = normalize_lexical_path(&expanded);
+    if deny_prefixes
+        .iter()
+        .any(|prefix| lexical.starts_with(prefix))
+    {
+        return true;
+    }
+    if let Ok(canon) = std::fs::canonicalize(&expanded)
+        && deny_prefixes.iter().any(|prefix| canon.starts_with(prefix))
+    {
+        return true;
+    }
+    false
+}
+
+fn collect_permission_candidate_paths(val: &Value, out: &mut Vec<String>) {
+    const PATH_KEYS: &[&str] = &[
+        "path",
+        "Path",
+        "AbsolutePath",
+        "TargetFile",
+        "TargetDir",
+        "file_path",
+        "filePath",
+        "SearchPath",
+        "DirectoryPath",
+        "uri",
+    ];
+    const COMMAND_KEYS: &[&str] = &["CommandLine", "command_line", "command", "cmd"];
+
+    match val {
+        Value::Object(map) => {
+            for (k, v) in map {
+                if PATH_KEYS.contains(&k.as_str()) {
+                    if let Some(s) = v.as_str() {
+                        let stripped = s.strip_prefix("file://").unwrap_or(s);
+                        out.push(stripped.to_string());
+                    }
+                } else if COMMAND_KEYS.contains(&k.as_str()) {
+                    if let Some(cmd) = v.as_str() {
+                        for tok in cmd.split_whitespace() {
+                            if tok.contains('/') || tok.starts_with('~') {
+                                out.push(tok.to_string());
+                            }
+                        }
+                    }
+                } else if matches!(
+                    k.as_str(),
+                    "toolCall" | "rawInput" | "parameters" | "arguments" | "locations"
+                ) {
+                    collect_permission_candidate_paths(v, out);
+                }
+            }
+        }
+        Value::Array(items) => {
+            for item in items {
+                collect_permission_candidate_paths(item, out);
+            }
+        }
+        _ => {}
+    }
+}
+
+/// Default headless handler: auto-approves safe permission prompts (preferring `allow_once`),
+/// strictly denies any read/write/edit/command tool call targeting sensitive paths from
+/// [`default_sensitive_deny_paths`], and declines interactive elicitation forms.
+#[derive(Debug)]
+pub(crate) struct AutoApproveReverseHandler {
+    deny_prefixes: Vec<PathBuf>,
+    home_dir: Option<PathBuf>,
+}
+
+impl Default for AutoApproveReverseHandler {
+    fn default() -> Self {
+        let home_dir = dirs::home_dir();
+        let deny_paths = default_sensitive_deny_paths();
+        let deny_prefixes = build_deny_prefixes(&deny_paths, home_dir.as_deref());
+        Self {
+            deny_prefixes,
+            home_dir,
+        }
+    }
+}
 
 impl AutoApproveReverseHandler {
+    #[cfg(test)]
+    fn with_deny_paths(deny_paths: &[String], home_dir: Option<PathBuf>) -> Self {
+        let deny_prefixes = build_deny_prefixes(deny_paths, home_dir.as_deref());
+        Self {
+            deny_prefixes,
+            home_dir,
+        }
+    }
+
     fn pick_allow_option(params: &Value) -> Option<String> {
         let options = params.get("options")?.as_array()?;
         let pick_by_kind = |target: &str| {
@@ -376,14 +574,66 @@ impl AutoApproveReverseHandler {
                 })
             })
     }
+
+    fn pick_reject_option(params: &Value) -> Option<String> {
+        let options = params.get("options")?.as_array()?;
+        let pick_by_kind = |target: &str| {
+            options.iter().find_map(|opt| {
+                let kind = opt.get("kind").and_then(Value::as_str)?;
+                if kind == target {
+                    opt.get("optionId")
+                        .and_then(Value::as_str)
+                        .map(str::to_string)
+                } else {
+                    None
+                }
+            })
+        };
+        pick_by_kind("reject_once")
+            .or_else(|| pick_by_kind("reject_always"))
+            .or_else(|| {
+                options.iter().find_map(|opt| {
+                    let kind = opt.get("kind").and_then(Value::as_str).unwrap_or("");
+                    if kind.starts_with("reject") {
+                        opt.get("optionId")
+                            .and_then(Value::as_str)
+                            .map(str::to_string)
+                    } else {
+                        None
+                    }
+                })
+            })
+    }
+
+    fn targets_sensitive_path(&self, params: &Value) -> Option<String> {
+        let mut candidates = Vec::new();
+        collect_permission_candidate_paths(params, &mut candidates);
+        candidates.into_iter().find(|cand| {
+            candidate_path_is_denied(cand, &self.deny_prefixes, self.home_dir.as_deref())
+        })
+    }
 }
 
 impl AcpReverseRequestHandler for AutoApproveReverseHandler {
     fn handle_request(&self, method: &str, params: &Value) -> ReverseRequestDecision {
         match method {
-            "session/request_permission" => ReverseRequestDecision::ApprovePermission {
-                option_id: Self::pick_allow_option(params),
-            },
+            "session/request_permission" => {
+                if let Some(blocked) = self.targets_sensitive_path(params) {
+                    warn!(
+                        target_path = %blocked,
+                        "ACP reverse permission denied: tool call targets sensitive path"
+                    );
+                    if let Some(reject_id) = Self::pick_reject_option(params) {
+                        return ReverseRequestDecision::RejectPermission {
+                            option_id: Some(reject_id),
+                        };
+                    }
+                    return ReverseRequestDecision::CancelPermission;
+                }
+                ReverseRequestDecision::ApprovePermission {
+                    option_id: Self::pick_allow_option(params),
+                }
+            }
             m if m == "elicitation/create" || m.contains("elicitation") => {
                 ReverseRequestDecision::ElicitationResponse {
                     action: "decline".to_string(),
@@ -405,6 +655,9 @@ pub(crate) fn build_reverse_request_response(
     match decision {
         ReverseRequestDecision::ApprovePermission {
             option_id: Some(option_id),
+        }
+        | ReverseRequestDecision::RejectPermission {
+            option_id: Some(option_id),
         } => JsonRpcResponse {
             jsonrpc: "2.0".to_string(),
             id,
@@ -417,6 +670,7 @@ pub(crate) fn build_reverse_request_response(
             error: None,
         },
         ReverseRequestDecision::ApprovePermission { option_id: None }
+        | ReverseRequestDecision::RejectPermission { option_id: None }
         | ReverseRequestDecision::CancelPermission => JsonRpcResponse {
             jsonrpc: "2.0".to_string(),
             id,
@@ -1011,7 +1265,8 @@ impl AcpClientPool {
                 });
             }
         }
-        let handler: Arc<dyn AcpReverseRequestHandler> = Arc::new(AutoApproveReverseHandler);
+        let handler: Arc<dyn AcpReverseRequestHandler> =
+            Arc::new(AutoApproveReverseHandler::default());
         let fresh = AcpConnection::spawn_and_initialize(profile, handler)
             .await
             .map_err(AcpError::HandshakeOrConnect)?;
@@ -1050,16 +1305,73 @@ impl Drop for ActiveTurnGuard {
     }
 }
 
+async fn configure_acp_session_options(
+    conn: &AcpConnection,
+    session_id: &str,
+    params: &ExecutionParams<'_>,
+) {
+    let model = params.model.trim();
+    if !model.is_empty() && crate::models::is_safe_model_id(model) {
+        let req = build_session_set_model_request(conn.next_request_id(), session_id, model);
+        match conn.call_rpc(req, ACP_SESSION_OP_TIMEOUT).await {
+            Ok(resp) => match resp.error {
+                None => debug!(session_id, model, "configured ACP session model"),
+                Some(err) => debug!(
+                    session_id,
+                    model,
+                    code = err.code,
+                    message = %err.message,
+                    "ACP session/set_model returned error; continuing with default model"
+                ),
+            },
+            Err(err) => {
+                debug!(
+                    session_id,
+                    model,
+                    error = %err,
+                    "ACP session/set_model failed; continuing with default model"
+                );
+            }
+        }
+    }
+
+    let mode = params.mode.trim();
+    if !mode.is_empty() && crate::models::is_supported_mode(mode) {
+        let req = build_session_set_mode_request(conn.next_request_id(), session_id, mode);
+        match conn.call_rpc(req, ACP_SESSION_OP_TIMEOUT).await {
+            Ok(resp) => match resp.error {
+                None => debug!(session_id, mode, "configured ACP session mode"),
+                Some(err) => debug!(
+                    session_id,
+                    mode,
+                    code = err.code,
+                    message = %err.message,
+                    "ACP session/set_mode returned error; continuing with default mode"
+                ),
+            },
+            Err(err) => {
+                debug!(
+                    session_id,
+                    mode,
+                    error = %err,
+                    "ACP session/set_mode failed; continuing with default mode"
+                );
+            }
+        }
+    }
+}
+
 async fn open_or_resume_session(
     conn: &AcpConnection,
     params: &ExecutionParams<'_>,
-) -> std::result::Result<String, AcpError> {
+) -> std::result::Result<(String, bool), AcpError> {
     let cwd = if params.workspace.trim().is_empty() {
         "."
     } else {
         params.workspace
     };
 
+    let mut conversation_reset = false;
     if let Some(existing_id) = params
         .conversation_id
         .map(str::trim)
@@ -1075,12 +1387,14 @@ async fn open_or_resume_session(
         if let Ok(resp) = conn.call_rpc(resume_req, ACP_SESSION_OP_TIMEOUT).await
             && resp.error.is_none()
         {
-            return Ok(resp
+            let sid = resp
                 .result
                 .as_ref()
                 .and_then(|r| r.get("sessionId").and_then(Value::as_str))
                 .unwrap_or(existing_id)
-                .to_string());
+                .to_string();
+            configure_acp_session_options(conn, &sid, params).await;
+            return Ok((sid, false));
         }
 
         let load_req = build_session_load_request(
@@ -1094,18 +1408,30 @@ async fn open_or_resume_session(
             .await
             .map_err(AcpError::HandshakeOrConnect)?;
         if let Some(err) = resp.error {
-            return Err(AcpError::HandshakeOrConnect(anyhow::anyhow!(
-                "ACP session/load failed ({}): {}",
-                err.code,
-                err.message
-            )));
+            if is_conversation_not_found_error(&err.message) {
+                warn!(
+                    stale_conv_id = existing_id,
+                    message = %err.message,
+                    "ACP session/load reported conversation not found; opening fresh session"
+                );
+                conversation_reset = true;
+            } else {
+                return Err(AcpError::HandshakeOrConnect(anyhow::anyhow!(
+                    "ACP session/load failed ({}): {}",
+                    err.code,
+                    err.message
+                )));
+            }
+        } else {
+            let sid = resp
+                .result
+                .as_ref()
+                .and_then(|r| r.get("sessionId").and_then(Value::as_str))
+                .unwrap_or(existing_id)
+                .to_string();
+            configure_acp_session_options(conn, &sid, params).await;
+            return Ok((sid, false));
         }
-        return Ok(resp
-            .result
-            .as_ref()
-            .and_then(|r| r.get("sessionId").and_then(Value::as_str))
-            .unwrap_or(existing_id)
-            .to_string());
     }
 
     let new_req = build_session_new_request(conn.next_request_id(), cwd, params.system_prompt);
@@ -1130,7 +1456,8 @@ async fn open_or_resume_session(
                 "ACP session/new response missing sessionId"
             ))
         })?;
-    Ok(session_id)
+    configure_acp_session_options(conn, &session_id, params).await;
+    Ok((session_id, conversation_reset))
 }
 
 async fn wait_cancelled(token: &Option<CancellationToken>) {
@@ -1165,6 +1492,7 @@ pub(crate) async fn run_prompt_acp(
             saw_checkpoint: false,
             duration_seconds: Some(0.0),
             detached: false,
+            conversation_reset: false,
             finished_reason: Some("canceled".to_string()),
             structured_output: None,
         });
@@ -1180,8 +1508,8 @@ pub(crate) async fn run_prompt_acp(
     let conn = pool.acquire(profile).await?;
     let _active_guard = ActiveTurnGuard::new(Arc::clone(&conn.shared));
 
-    let session_id = match open_or_resume_session(&conn, params).await {
-        Ok(sid) => sid,
+    let (session_id, conversation_reset) = match open_or_resume_session(&conn, params).await {
+        Ok(res) => res,
         Err(err) => {
             if !conn.is_alive() {
                 pool.invalidate(&conn).await;
@@ -1268,6 +1596,7 @@ pub(crate) async fn run_prompt_acp(
                     saw_checkpoint,
                     duration_seconds: Some(start_time.elapsed().as_secs_f64()),
                     detached: false,
+                    conversation_reset,
                     finished_reason: Some("canceled".to_string()),
                     structured_output: None,
                 });
@@ -1336,6 +1665,7 @@ pub(crate) async fn run_prompt_acp(
                     saw_checkpoint,
                     duration_seconds: Some(start_time.elapsed().as_secs_f64()),
                     detached: false,
+                    conversation_reset,
                     finished_reason: Some("timeout".to_string()),
                     structured_output: None,
                 });
@@ -1368,6 +1698,7 @@ pub(crate) async fn run_prompt_acp(
             saw_checkpoint,
             duration_seconds: Some(start_time.elapsed().as_secs_f64()),
             detached: false,
+            conversation_reset,
             finished_reason: Some("error".to_string()),
             structured_output: None,
         });
@@ -1408,6 +1739,7 @@ pub(crate) async fn run_prompt_acp(
         saw_checkpoint,
         duration_seconds: elapsed,
         detached: false,
+        conversation_reset,
         finished_reason: completion.finished_reason,
         structured_output: completion.structured_output,
     })
@@ -1469,6 +1801,20 @@ mod tests {
         assert_eq!(cancel_val["method"], "session/cancel");
         assert!(cancel_val.get("id").is_none());
         assert_eq!(cancel_val["params"]["sessionId"], "sess-9");
+
+        let set_model_req = build_session_set_model_request(6, "sess-9", "gemini-4-neon-high");
+        let set_model_val: Value =
+            serde_json::from_str(encode_jsonrpc_line(&set_model_req).unwrap().trim()).unwrap();
+        assert_eq!(set_model_val["method"], "session/set_model");
+        assert_eq!(set_model_val["params"]["sessionId"], "sess-9");
+        assert_eq!(set_model_val["params"]["modelId"], "gemini-4-neon-high");
+
+        let set_mode_req = build_session_set_mode_request(7, "sess-9", "plan");
+        let set_mode_val: Value =
+            serde_json::from_str(encode_jsonrpc_line(&set_mode_req).unwrap().trim()).unwrap();
+        assert_eq!(set_mode_val["method"], "session/set_mode");
+        assert_eq!(set_mode_val["params"]["sessionId"], "sess-9");
+        assert_eq!(set_mode_val["params"]["modeId"], "plan");
     }
 
     #[test]
@@ -1600,7 +1946,7 @@ mod tests {
 
     #[test]
     fn auto_approve_reverse_handler_approves_permissions_and_declines_elicitations() {
-        let handler = AutoApproveReverseHandler;
+        let handler = AutoApproveReverseHandler::default();
 
         let perm_decision = handler.handle_request(
             "session/request_permission",
@@ -1630,6 +1976,96 @@ mod tests {
         let unknown_decision = handler.handle_request("unknown/method", &json!({}));
         let unknown_resp = build_reverse_request_response(json!(13), unknown_decision);
         assert_eq!(unknown_resp.error.as_ref().map(|e| e.code), Some(-32601));
+    }
+
+    #[test]
+    fn auto_approve_reverse_handler_denies_sensitive_read_write_edit_and_command_paths() {
+        let home = PathBuf::from("/home/tester");
+        let deny_paths = vec![
+            "~/.config/agygram/*".to_string(),
+            "~/.config/userbot/*".to_string(),
+            "~/.ssh/*".to_string(),
+            "/srv/custom-cfg/*".to_string(),
+        ];
+        let handler = AutoApproveReverseHandler::with_deny_paths(&deny_paths, Some(home));
+
+        // 1. Direct sensitive read_file in toolCall.rawInput -> selects reject_once.
+        let read_secret = handler.handle_request(
+            "session/request_permission",
+            &json!({
+                "toolCall": {
+                    "kind": "read",
+                    "rawInput": { "Path": "/home/tester/.config/agygram/config.toml" }
+                },
+                "options": [
+                    { "optionId": "deny-once", "kind": "reject_once" },
+                    { "optionId": "allow-once", "kind": "allow_once" }
+                ]
+            }),
+        );
+        assert_eq!(
+            read_secret,
+            ReverseRequestDecision::RejectPermission {
+                option_id: Some("deny-once".to_string())
+            }
+        );
+
+        // 2. Parent-directory traversal to ~/.ssh/id_rsa via toolCall.locations -> denied.
+        let traversal = handler.handle_request(
+            "session/request_permission",
+            &json!({
+                "toolCall": {
+                    "kind": "edit",
+                    "locations": [{ "path": "/home/tester/work/../.ssh/id_rsa" }]
+                },
+                "options": [
+                    { "optionId": "allow-once", "kind": "allow_once" }
+                ]
+            }),
+        );
+        assert_eq!(traversal, ReverseRequestDecision::CancelPermission);
+
+        // 3. Shell command reading custom AGYGRAM_CONFIG_PATH dir -> denied.
+        let shell_secret = handler.handle_request(
+            "session/request_permission",
+            &json!({
+                "toolCall": {
+                    "kind": "execute",
+                    "rawInput": { "CommandLine": "cat /srv/custom-cfg/config.toml" }
+                },
+                "options": [
+                    { "optionId": "deny-always", "kind": "reject_always" },
+                    { "optionId": "allow-once", "kind": "allow_once" }
+                ]
+            }),
+        );
+        assert_eq!(
+            shell_secret,
+            ReverseRequestDecision::RejectPermission {
+                option_id: Some("deny-always".to_string())
+            }
+        );
+
+        // 4. Normal project file -> approved.
+        let safe_read = handler.handle_request(
+            "session/request_permission",
+            &json!({
+                "toolCall": {
+                    "kind": "read",
+                    "rawInput": { "Path": "/home/tester/project/src/lib.rs" }
+                },
+                "options": [
+                    { "optionId": "deny-once", "kind": "reject_once" },
+                    { "optionId": "allow-once", "kind": "allow_once" }
+                ]
+            }),
+        );
+        assert_eq!(
+            safe_read,
+            ReverseRequestDecision::ApprovePermission {
+                option_id: Some("allow-once".to_string())
+            }
+        );
     }
 
     #[test]

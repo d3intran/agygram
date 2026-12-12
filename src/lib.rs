@@ -19,8 +19,9 @@ use session::SessionManager;
 use std::io::Write;
 use std::path::Path;
 use std::sync::Arc;
+use std::time::Duration;
 use tokio_util::sync::CancellationToken;
-use tracing::{error, info, warn};
+use tracing::{debug, error, info, warn};
 use tracing_subscriber::EnvFilter;
 
 #[derive(Parser)]
@@ -376,6 +377,19 @@ fn run_check() -> Result<()> {
                 println!("   ✅ agy CLI 版本: {ver}");
             }
         }
+        match tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+        {
+            Ok(rt) => match rt.block_on(executor::check_agy_login_status()) {
+                Ok(true) => println!("   ✅ agy OAuth 登录状态: 已登录"),
+                Ok(false) => {
+                    println!("   ⚠️ agy OAuth 登录状态: 未登录 (请运行 `agy login` 完成认证)");
+                }
+                Err(err) => println!("   ⚠️ 无法检查 agy OAuth 登录状态: {err}"),
+            },
+            Err(err) => println!("   ⚠️ 无法初始化检查运行时: {err}"),
+        }
     } else {
         println!("   ⚠️ 未在 PATH 中找到 agy CLI，请确认 agy 已正确安装并添加到 PATH。");
     }
@@ -446,7 +460,7 @@ async fn wait_for_surviving_bot(
     };
     let final_res = match first {
         Some(res) => Some(res),
-        None => tokio::time::timeout(std::time::Duration::from_secs(5), &mut task)
+        None => tokio::time::timeout(Duration::from_secs(5), &mut task)
             .await
             .ok(),
     };
@@ -506,7 +520,7 @@ async fn run_dual_bot_daemon(
         }
         () = async {
             shutdown_cancel.cancelled().await;
-            tokio::time::sleep(std::time::Duration::from_secs(6)).await;
+            tokio::time::sleep(Duration::from_secs(6)).await;
         } => {
             warn!("Dual-bot graceful shutdown timed out after 6s; aborting remaining tasks.");
             tg_task.abort();
@@ -550,6 +564,64 @@ async fn run_dual_bot_daemon(
     Ok(())
 }
 
+const AUTO_CLEANUP_INITIAL_GRACE: Duration = Duration::from_secs(10 * 60);
+const AUTO_CLEANUP_INTERVAL: Duration = Duration::from_secs(24 * 60 * 60);
+
+#[inline]
+#[must_use]
+fn is_runtime_idle_for_maintenance(status: &session::GlobalRuntimeStatus) -> bool {
+    status.tg_running == 0
+        && status.qq_running == 0
+        && status.detached_count == 0
+        && status.active_exec_slots == 0
+}
+
+fn spawn_idle_conversation_maintenance(
+    session_mgr: Arc<SessionManager>,
+    cancel: CancellationToken,
+) {
+    tokio::spawn(async move {
+        tokio::select! {
+            biased;
+            () = cancel.cancelled() => return,
+            () = tokio::time::sleep(AUTO_CLEANUP_INITIAL_GRACE) => {}
+        }
+
+        loop {
+            if cancel.is_cancelled() {
+                return;
+            }
+            let status = session_mgr.global_status_snapshot().await;
+            if is_runtime_idle_for_maintenance(&status) {
+                match executor::compact_agy_conversations().await {
+                    Ok(summary) => info!(
+                        summary = %summary,
+                        "Periodic idle `agy conversations compact` maintenance completed"
+                    ),
+                    Err(err) => warn!(
+                        error = %err,
+                        "Periodic idle `agy conversations compact` maintenance failed"
+                    ),
+                }
+            } else {
+                debug!(
+                    tg_running = status.tg_running,
+                    qq_running = status.qq_running,
+                    detached = status.detached_count,
+                    active_slots = status.active_exec_slots,
+                    "Skipping periodic conversation maintenance while turns are active"
+                );
+            }
+
+            tokio::select! {
+                biased;
+                () = cancel.cancelled() => return,
+                () = tokio::time::sleep(AUTO_CLEANUP_INTERVAL) => {}
+            }
+        }
+    });
+}
+
 fn run_daemon() -> Result<()> {
     let rt = tokio::runtime::Builder::new_multi_thread()
         .enable_all()
@@ -582,6 +654,9 @@ fn run_daemon() -> Result<()> {
         });
 
         let shutdown_cancel = CancellationToken::new();
+        if config.auto_cleanup_conversations {
+            spawn_idle_conversation_maintenance(session_mgr.clone(), shutdown_cancel.child_token());
+        }
         let signal_cancel = shutdown_cancel.clone();
         let signal_task = tokio::spawn(async move {
             let sig = wait_for_shutdown_signal().await;
@@ -710,11 +785,44 @@ mod tests {
         assert_eq!(parsed.idle_timeout_secs, 420);
         assert_eq!(parsed.max_concurrent_agy, 2);
         assert_eq!(parsed.executor_backend, "persistent");
-        assert_eq!(parsed.persistent_idle_timeout_secs, 180);
+        assert_eq!(parsed.persistent_idle_timeout_secs, 360);
         assert_eq!(parsed.acp_idle_timeout_secs, 300);
         assert_eq!(parsed.auto_compact_threshold_tokens, 160_000);
         assert_eq!(parsed.auto_compact_idle_decay_secs, 1800);
-        assert_eq!(parsed.auto_compact_idle_threshold_tokens, 120_000);
+        assert_eq!(parsed.auto_compact_idle_threshold_tokens, 95_000);
+        assert!(parsed.auto_cleanup_conversations);
+        assert!(parsed.qq_defang_urls);
+    }
+
+    #[test]
+    fn runtime_idle_maintenance_requires_zero_active_work() {
+        let idle = session::GlobalRuntimeStatus::default();
+        assert!(is_runtime_idle_for_maintenance(&idle));
+
+        assert!(!is_runtime_idle_for_maintenance(
+            &session::GlobalRuntimeStatus {
+                tg_running: 1,
+                ..idle.clone()
+            }
+        ));
+        assert!(!is_runtime_idle_for_maintenance(
+            &session::GlobalRuntimeStatus {
+                qq_running: 1,
+                ..idle.clone()
+            }
+        ));
+        assert!(!is_runtime_idle_for_maintenance(
+            &session::GlobalRuntimeStatus {
+                detached_count: 1,
+                ..idle.clone()
+            }
+        ));
+        assert!(!is_runtime_idle_for_maintenance(
+            &session::GlobalRuntimeStatus {
+                active_exec_slots: 1,
+                ..idle
+            }
+        ));
     }
 
     #[test]

@@ -252,24 +252,36 @@ fn decode_deferred_payload(
     raw_d: serde_json::Value,
 ) -> IncomingWsPayload {
     match WsOpcode::from_u8(op) {
-        Some(WsOpcode::Hello) => match serde_json::from_value::<WsHelloData>(raw_d) {
-            Ok(hello) => IncomingWsPayload::Hello(hello),
-            Err(err) => IncomingWsPayload::DecodeError {
-                event_type: "HELLO",
-                error: err.to_string(),
-            },
-        },
+        Some(WsOpcode::Hello) => {
+            if raw_d.is_null() {
+                IncomingWsPayload::None
+            } else {
+                match serde_json::from_value::<WsHelloData>(raw_d) {
+                    Ok(hello) => IncomingWsPayload::Hello(hello),
+                    Err(err) => IncomingWsPayload::DecodeError {
+                        event_type: "HELLO",
+                        error: err.to_string(),
+                    },
+                }
+            }
+        }
         Some(WsOpcode::InvalidSession) => {
             IncomingWsPayload::InvalidSession(raw_d.as_bool().unwrap_or(false))
         }
         Some(WsOpcode::Dispatch) => match event_type.unwrap_or("") {
-            "READY" => match serde_json::from_value::<WsReadyData>(raw_d) {
-                Ok(ready) => IncomingWsPayload::Ready(ready),
-                Err(err) => IncomingWsPayload::DecodeError {
-                    event_type: "READY",
-                    error: err.to_string(),
-                },
-            },
+            "READY" => {
+                if raw_d.is_null() {
+                    IncomingWsPayload::None
+                } else {
+                    match serde_json::from_value::<WsReadyData>(raw_d) {
+                        Ok(ready) => IncomingWsPayload::Ready(ready),
+                        Err(err) => IncomingWsPayload::DecodeError {
+                            event_type: "READY",
+                            error: err.to_string(),
+                        },
+                    }
+                }
+            }
             "C2C_MESSAGE_CREATE" => match serde_json::from_value::<Box<C2CMessageEvent>>(raw_d) {
                 Ok(ev) => IncomingWsPayload::C2cMessage(ev),
                 Err(err) => IncomingWsPayload::DecodeError {
@@ -341,9 +353,12 @@ impl<'de> Deserialize<'de> for IncomingWsFrame {
                         }
                         WsFrameField::D => match op.and_then(WsOpcode::from_u8) {
                             Some(WsOpcode::Hello) => {
-                                if let Some(hello) = map.next_value::<Option<WsHelloData>>()? {
-                                    payload = Some(IncomingWsPayload::Hello(hello));
-                                }
+                                let raw_d = map.next_value::<serde_json::Value>()?;
+                                payload = Some(decode_deferred_payload(
+                                    WsOpcode::Hello.as_u8(),
+                                    None,
+                                    raw_d,
+                                ));
                             }
                             Some(WsOpcode::InvalidSession) => {
                                 let resumable = map.next_value::<LenientOptBool>()?.0;
@@ -352,22 +367,20 @@ impl<'de> Deserialize<'de> for IncomingWsFrame {
                                 ));
                             }
                             Some(WsOpcode::Dispatch) => match t.as_deref() {
-                                Some("READY") => {
-                                    if let Some(ready) = map.next_value::<Option<WsReadyData>>()? {
-                                        payload = Some(IncomingWsPayload::Ready(ready));
-                                    }
-                                }
-                                Some("C2C_MESSAGE_CREATE") => {
-                                    let ev = map.next_value::<Box<C2CMessageEvent>>()?;
-                                    payload = Some(IncomingWsPayload::C2cMessage(ev));
-                                }
-                                Some("GROUP_AT_MESSAGE_CREATE") => {
-                                    let ev = map.next_value::<Box<GroupMessageEvent>>()?;
-                                    payload = Some(IncomingWsPayload::GroupAtMessage(ev));
-                                }
-                                Some("GROUP_MESSAGE_CREATE") => {
-                                    let ev = map.next_value::<Box<GroupMessageEvent>>()?;
-                                    payload = Some(IncomingWsPayload::GroupPassiveMessage(ev));
+                                Some(
+                                    ev @ ("READY"
+                                    | "C2C_MESSAGE_CREATE"
+                                    | "GROUP_AT_MESSAGE_CREATE"
+                                    | "GROUP_MESSAGE_CREATE"),
+                                ) => {
+                                    // Decode via Value so schema mismatches inside `d` are caught
+                                    // as `DecodeError` without aborting outer frame parsing (`s`).
+                                    let raw_d = map.next_value::<serde_json::Value>()?;
+                                    payload = Some(decode_deferred_payload(
+                                        WsOpcode::Dispatch.as_u8(),
+                                        Some(ev),
+                                        raw_d,
+                                    ));
                                 }
                                 Some(_) => {
                                     let _ = map.next_value::<IgnoredAny>()?;
@@ -530,14 +543,15 @@ pub(crate) async fn run_gateway(
         retry_delay = next_delay;
     }
 
-    // Cooperatively cancel active & detached QQ tasks and send SIGINT to in-flight agy processes
-    // before waiting for graceful exit within the shutdown drain budget.
+    // Cooperatively cancel active & detached QQ tasks and drain them without calling
+    // global `session_mgr.shutdown_all_processes()`, so QQ exiting independently in dual-bot
+    // mode never kills in-flight Telegram `agy` processes (`lib.rs` handles final global cleanup).
     runtime.begin_shutdown();
-    session_mgr.shutdown_all_processes().await;
     tokio::join!(
         drain_dispatch_tasks(&mut join_set, SHUTDOWN_DRAIN_TIMEOUT),
         runtime.drain_detached(SHUTDOWN_DRAIN_TIMEOUT),
     );
+    super::context::flush_context_cache_now();
     Ok(())
 }
 
@@ -680,14 +694,14 @@ async fn run_connection_session(
         res = client.get_auth_header() => res?,
     };
 
-    // Consume any pending resume_state upfront so a failed Resume automatically falls back to
-    // fresh Identify on the next attempt.
+    // Keep `resume_state` intact if writing `Op 6 Resume` fails transiently; consume it only
+    // after the frame is sent, and restore it below if the session disconnects transiently before
+    // `RESUMED` arrives or receives a resumable `Op 9`.
     let mut session_id: Option<String> = None;
     let mut last_s: Option<u64> = None;
     let attempted_resume;
 
-    if let Some(resume) = resume_state.take() {
-        attempted_resume = true;
+    if let Some(resume) = resume_state.as_ref() {
         let resume_frame = WsOutgoingEnvelope {
             op: WsOpcode::Resume.as_u8(),
             d: WsResumeData {
@@ -699,9 +713,11 @@ async fn run_connection_session(
         let payload =
             serde_json::to_string(&resume_frame).context("Failed to serialize Op 6 Resume")?;
         send_ws_frame(&mut ws_write, Message::Text(payload)).await?;
-        session_id = Some(resume.session_id);
-        last_s = Some(resume.last_seq);
-        info!(seq = resume.last_seq, "Op 6 Resume sent to QQ Gateway");
+        let consumed = resume_state.take().expect("resume_state was Some");
+        attempted_resume = true;
+        info!(seq = consumed.last_seq, "Op 6 Resume sent to QQ Gateway");
+        session_id = Some(consumed.session_id);
+        last_s = Some(consumed.last_seq);
     } else {
         attempted_resume = false;
         let identify_frame = WsOutgoingEnvelope {
@@ -923,9 +939,9 @@ async fn run_connection_session(
                                 warn!(resumable, "QQ Gateway returned Op 9 Invalid Session");
                                 if !resumable {
                                     client.invalidate_auth_header(&auth_header);
+                                    session_id = None;
+                                    session_established = false;
                                 }
-                                session_id = None;
-                                session_established = false;
                                 break DisconnectReason::InvalidSession { resumable };
                             }
                             Some(WsOpcode::HeartbeatAck) => {
@@ -970,17 +986,14 @@ async fn run_connection_session(
         }
     };
 
-    if session_established
-        && !matches!(
-            reason,
-            DisconnectReason::Cancelled | DisconnectReason::InvalidSession { .. }
-        )
-        && let Some(sid) = session_id
-    {
-        *resume_state = Some(ResumeState {
-            session_id: sid,
-            last_seq: last_s.unwrap_or(0),
-        });
+    if let Some(next_resume) = resolve_post_session_resume_state(
+        &reason,
+        session_established,
+        attempted_resume,
+        session_id,
+        last_s,
+    ) {
+        *resume_state = Some(next_resume);
     }
 
     Ok(SessionExit {
@@ -989,6 +1002,36 @@ async fn run_connection_session(
         ws_connected: true,
         attempted_resume,
     })
+}
+
+/// Decides whether `resume_state` should be preserved/restored for the next gateway reconnect.
+/// Keeps `resume_state` on `Op 9 InvalidSession { resumable: true }` and restores it if a
+/// transient disconnect / `Op 7 Reconnect` occurred before `RESUMED` arrived.
+#[must_use]
+fn resolve_post_session_resume_state(
+    reason: &DisconnectReason,
+    session_established: bool,
+    attempted_resume: bool,
+    session_id: Option<String>,
+    last_s: Option<u64>,
+) -> Option<ResumeState> {
+    let keep = match reason {
+        DisconnectReason::Cancelled => false,
+        DisconnectReason::InvalidSession { resumable } => *resumable,
+        DisconnectReason::ServerClosed(code) => !code.is_some_and(is_non_resumable_close_code),
+        DisconnectReason::ReconnectRequested
+        | DisconnectReason::HeartbeatTimeout
+        | DisconnectReason::TransportError(_)
+        | DisconnectReason::Eof => true,
+    };
+    if keep && (session_established || attempted_resume) {
+        session_id.map(|sid| ResumeState {
+            session_id: sid,
+            last_seq: last_s.unwrap_or(0),
+        })
+    } else {
+        None
+    }
 }
 
 #[inline]
@@ -1603,5 +1646,102 @@ mod tests {
         let ack: IncomingWsFrame = serde_json::from_str(r#"{"op":11,"s":null,"t":null}"#).unwrap();
         assert_eq!(WsOpcode::from_u8(ack.op), Some(WsOpcode::HeartbeatAck));
         assert!(matches!(ack.payload, IncomingWsPayload::None));
+    }
+
+    #[test]
+    fn in_order_ws_frame_decode_error_preserves_seq_and_event_type() {
+        // Standard QQ key order (`op`, `s`, `t`, `d`) with broken `d` must yield DecodeError and keep `s`.
+        let broken_c2c: IncomingWsFrame = serde_json::from_str(
+            r#"{"op":0,"s":99,"t":"C2C_MESSAGE_CREATE","d":{"id":12345,"author":"wrong_type"}}"#,
+        )
+        .expect("bad payload `d` must not fail whole frame");
+        assert_eq!(broken_c2c.s, Some(99));
+        assert!(matches!(
+            broken_c2c.payload,
+            IncomingWsPayload::DecodeError {
+                event_type: "C2C_MESSAGE_CREATE",
+                ..
+            }
+        ));
+
+        // Even when `s` appears AFTER a broken `d`, the outer map continues and captures `s`.
+        let s_after_bad_d: IncomingWsFrame = serde_json::from_str(
+            r#"{"op":0,"t":"GROUP_AT_MESSAGE_CREATE","d":{"unexpected":true},"s":105}"#,
+        )
+        .expect("`s` after bad `d` must still parse");
+        assert_eq!(s_after_bad_d.s, Some(105));
+        assert!(matches!(
+            s_after_bad_d.payload,
+            IncomingWsPayload::DecodeError {
+                event_type: "GROUP_AT_MESSAGE_CREATE",
+                ..
+            }
+        ));
+    }
+
+    #[test]
+    fn resolve_post_session_resume_state_handles_resumable_op9_and_pre_resumed_disconnects() {
+        let sid = || Some("sess_abc".to_string());
+
+        // Op 9 with resumable=true MUST keep resume_state!
+        assert_eq!(
+            resolve_post_session_resume_state(
+                &DisconnectReason::InvalidSession { resumable: true },
+                true,
+                false,
+                sid(),
+                Some(42),
+            ),
+            Some(ResumeState {
+                session_id: "sess_abc".to_string(),
+                last_seq: 42,
+            })
+        );
+
+        // Op 9 with resumable=false clears resume_state.
+        assert_eq!(
+            resolve_post_session_resume_state(
+                &DisconnectReason::InvalidSession { resumable: false },
+                true,
+                true,
+                sid(),
+                Some(42),
+            ),
+            None
+        );
+
+        // Transient TransportError or Op 7 during Resume BEFORE RESUMED arrives restores resume_state!
+        for transient in [
+            DisconnectReason::TransportError("reset".into()),
+            DisconnectReason::ReconnectRequested,
+            DisconnectReason::Eof,
+            DisconnectReason::HeartbeatTimeout,
+        ] {
+            assert_eq!(
+                resolve_post_session_resume_state(&transient, false, true, sid(), Some(77)),
+                Some(ResumeState {
+                    session_id: "sess_abc".to_string(),
+                    last_seq: 77,
+                })
+            );
+        }
+
+        // Non-resumable close code (4009) clears resume_state even during attempted resume.
+        assert_eq!(
+            resolve_post_session_resume_state(
+                &DisconnectReason::ServerClosed(Some(4009)),
+                false,
+                true,
+                sid(),
+                Some(77),
+            ),
+            None
+        );
+
+        // Fresh Identify that never reached READY has no resume_state to save.
+        assert_eq!(
+            resolve_post_session_resume_state(&DisconnectReason::Eof, false, false, None, None,),
+            None
+        );
     }
 }

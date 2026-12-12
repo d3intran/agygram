@@ -230,6 +230,8 @@ pub(crate) async fn run_qq_bot_with_cancel(
         app_secret,
         config.proxy_url.as_deref(),
     )?);
+    client.configure_markdown_override(config.qq_markdown_enabled);
+    client.configure_defang_urls(config.qq_defang_urls);
 
     gateway::run_gateway(client, config, session_mgr, cancel).await
 }

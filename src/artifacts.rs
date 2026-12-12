@@ -426,17 +426,28 @@ fn strip_markers_from_line(line: &str, out_paths: &mut Vec<String>) -> (String, 
 
     while let Some(rel_start) = lower[cursor..].find("[[send_file:") {
         let abs_start = cursor + rel_start;
-        rebuilt.push_str(&line[cursor..abs_start]);
         let arg_start = abs_start + "[[send_file:".len();
         if let Some(rel_end) = line[arg_start..].find("]]") {
             let arg_end = arg_start + rel_end;
+            let marker_end = arg_end + 2;
+            let before_ticks = line[cursor..abs_start]
+                .bytes()
+                .rev()
+                .take_while(|&b| b == b'`')
+                .count();
+            let after_ticks = line[marker_end..]
+                .bytes()
+                .take_while(|&b| b == b'`')
+                .count();
+            let wrap_ticks = before_ticks.min(after_ticks);
+            rebuilt.push_str(&line[cursor..abs_start - wrap_ticks]);
             if let Some(path) = clean_send_file_arg(&line[arg_start..arg_end]) {
                 out_paths.push(path);
             }
-            cursor = arg_end + 2;
+            cursor = marker_end + wrap_ticks;
             matched = true;
         } else {
-            rebuilt.push_str(&line[abs_start..]);
+            rebuilt.push_str(&line[cursor..]);
             cursor = line.len();
             break;
         }
@@ -584,7 +595,12 @@ fn strip_trailing_unclosed_send_file_marker(text: &str) -> Cow<'_, str> {
         return Cow::Borrowed(text);
     }
 
-    let cut = text[..cut_pos].trim_end_matches([' ', '\t', '\r', '\n']);
+    let before_cut = &text[..cut_pos];
+    let without_open_tick = before_cut
+        .strip_suffix('`')
+        .filter(|prefix| prefix.is_empty() || prefix.ends_with([' ', '\t', '\r', '\n']))
+        .unwrap_or(before_cut);
+    let cut = without_open_tick.trim_end_matches([' ', '\t', '\r', '\n']);
     Cow::Owned(cut.to_string())
 }
 
@@ -2169,5 +2185,35 @@ mod tests {
         }
 
         let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn strip_markers_removes_wrapping_backticks_cleanly() {
+        let (cleaned, paths) =
+            extract_explicit_send_files("已生成图片！\n`[[send_file:scratch/cat.png]]`");
+        assert_eq!(cleaned, "已生成图片！");
+        assert_eq!(paths, vec!["scratch/cat.png".to_string()]);
+
+        let (inline_cleaned, inline_paths) =
+            extract_explicit_send_files("请查收 `[[send_file:report.pdf]]` 谢谢");
+        assert_eq!(inline_cleaned, "请查收  谢谢");
+        assert_eq!(inline_paths, vec!["report.pdf".to_string()]);
+
+        let (double_cleaned, double_paths) =
+            extract_explicit_send_files("完成：\n``[[send_file:scratch/a.webp]]``");
+        assert_eq!(double_cleaned, "完成：");
+        assert_eq!(double_paths, vec!["scratch/a.webp".to_string()]);
+
+        // Adjacent unrelated inline code stays intact.
+        let (keep_code, keep_paths) =
+            extract_explicit_send_files("查看 `README.md` [[send_file:scratch/out.png]]");
+        assert_eq!(keep_code, "查看 `README.md` ");
+        assert_eq!(keep_paths, vec!["scratch/out.png".to_string()]);
+
+        // Unclosed backtick-wrapped streaming marker also strips cleanly without stray tick.
+        assert_eq!(
+            strip_send_file_markers_for_draft("画好啦！\n`[[send_file:/tmp/cat"),
+            "画好啦！"
+        );
     }
 }

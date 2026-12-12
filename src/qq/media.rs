@@ -1,9 +1,11 @@
 //! Inbound QQ attachment downloading, deduplication, scratch GC, outbound file/artifact routing,
 //! inline UTF-8 previews, and Fish Audio voice synthesis delivery.
 
-use super::client::{MAX_DIRECT_MEDIA_BYTES, QqClient, QqTarget};
+use super::client::{
+    MAX_DIRECT_MEDIA_BYTES, QqClient, QqTarget, is_passive_or_proactive_limit_error,
+};
 use super::context;
-use super::delivery::{reply, reply_with_budget};
+use super::delivery::{QQ_PASSIVE_REPLY_LIMIT, reply, reply_with_budget};
 use super::types::{MessageAttachment, QqMediaFileType};
 use anyhow::Result;
 use futures_util::stream::{self, StreamExt};
@@ -29,6 +31,7 @@ const QQ_TEXT_PREVIEW_MAX_CHARS: usize = 1600;
 
 const SCRATCH_CLEANUP_INTERVAL: Duration = Duration::from_secs(3600);
 const SCRATCH_ATTACHMENT_TTL: Duration = Duration::from_secs(7 * 24 * 3600);
+const SCRATCH_RESIZE_TEMP_TTL: Duration = Duration::from_secs(3600);
 const SCRATCH_ATTACHMENT_MAX_BYTES: u64 = 100 * 1024 * 1024;
 
 const FNV1A_OFFSET_BASIS: u64 = 0xcbf2_9ce4_8422_2325;
@@ -36,71 +39,7 @@ const FNV1A_PRIME: u64 = 0x0000_0100_0000_01b3;
 
 static LAST_SCRATCH_GC: OnceLock<StdMutex<FxHashMap<PathBuf, Instant>>> = OnceLock::new();
 
-/// Drops Fish Audio emotion cues (`[calm]`, `[happy]`, etc.) using the shared
-/// [`crate::tts::is_emotion_tag`] predicate so voice fallback renders clean text without
-/// allocating when no emotion cues are present (handles nested brackets like `[outer [calm]]`).
-#[must_use]
-pub(crate) fn strip_emotion_tags(text: &str) -> Cow<'_, str> {
-    let trimmed = text.trim();
-    if !trimmed.contains('[') {
-        return Cow::Borrowed(trimmed);
-    }
-
-    let mut scan = trimmed;
-    let mut offset = 0usize;
-    let mut first_tag_offset = None;
-    while let Some(open) = scan.find('[') {
-        let after = &scan[open + 1..];
-        let Some(delim_pos) = after.find(['[', ']']) else {
-            break;
-        };
-        if after.as_bytes()[delim_pos] == b'[' {
-            // Nested `[` before any `]`: advance to the inner `[` so `[outer [calm]]` finds `[calm]`.
-            let step = open + 1 + delim_pos;
-            offset += step;
-            scan = &scan[step..];
-            continue;
-        }
-        if crate::tts::is_emotion_tag(&after[..delim_pos]) {
-            first_tag_offset = Some(offset + open);
-            break;
-        }
-        let step = open + 1 + delim_pos + 1;
-        offset += step;
-        scan = &scan[step..];
-    }
-
-    let Some(first_open) = first_tag_offset else {
-        return Cow::Borrowed(trimmed);
-    };
-
-    let mut out = String::with_capacity(trimmed.len());
-    out.push_str(&trimmed[..first_open]);
-    let mut rest = &trimmed[first_open..];
-    while let Some(open) = rest.find('[') {
-        out.push_str(&rest[..open]);
-        let after = &rest[open + 1..];
-        let Some(delim_pos) = after.find(['[', ']']) else {
-            out.push('[');
-            out.push_str(after);
-            return Cow::Owned(out.trim().to_string());
-        };
-        if after.as_bytes()[delim_pos] == b'[' {
-            out.push('[');
-            out.push_str(&after[..delim_pos]);
-            rest = &after[delim_pos..];
-            continue;
-        }
-        let tag = &after[..delim_pos];
-        if !crate::tts::is_emotion_tag(tag) {
-            out.push('[');
-            out.push_str(&after[..delim_pos + 1]);
-        }
-        rest = &after[delim_pos + 1..];
-    }
-    out.push_str(rest);
-    Cow::Owned(out.trim().to_string())
-}
+pub(crate) use crate::tts::strip_emotion_tags;
 
 /// QQ's message id is remote-controlled and may carry separators; keep a short alnum token
 /// before it becomes part of a filename.
@@ -559,8 +498,22 @@ fn is_auto_downloaded_scratch_attachment(file_name: &str) -> bool {
         || prefix.starts_with("quote")
 }
 
+/// Identifies archived QQ overflow replies (`scratch/reply-*.md`), pruned once older than 7 days.
+#[inline]
+#[must_use]
+fn is_overflow_reply_archive(file_name: &str) -> bool {
+    file_name.starts_with("reply-") && file_name.ends_with(".md")
+}
+
+/// Identifies orphaned image-downscale temp files (`scratch/.*.resize-*`), pruned after 1 hour.
+#[inline]
+#[must_use]
+fn is_orphaned_resize_temp(file_name: &str) -> bool {
+    file_name.starts_with('.') && file_name.contains(".resize-")
+}
+
 /// Spawns a throttled (at most once per hour per `scratch_dir`) background GC pass to keep
-/// auto-downloaded attachments bounded on disk.
+/// auto-downloaded attachments, old overflow archives, and orphaned resize temp files bounded.
 pub(crate) fn maybe_spawn_scratch_cleanup(scratch_dir: PathBuf) {
     let map_lock = LAST_SCRATCH_GC.get_or_init(|| StdMutex::new(FxHashMap::default()));
     let should_run = {
@@ -588,21 +541,64 @@ pub(crate) fn maybe_spawn_scratch_cleanup(scratch_dir: PathBuf) {
     }
 }
 
+/// Immediately runs scratch GC for `<workspace>/scratch`, pruning:
+/// - auto-downloaded attachments (`m*`) older than 7 days or above 100 MB (LRU)
+/// - archived overflow replies (`reply-*.md`) older than 7 days
+/// - orphaned image-resize temp files (`.*.resize-*`) older than 1 hour
+///
+/// Returns `(removed_files, freed_bytes)`.
+pub(crate) async fn run_scratch_gc_now(workspace: &str) -> (usize, u64) {
+    let scratch_dir = Path::new(workspace).join("scratch");
+    let stats = cleanup_old_scratch_attachments_with_limits_ext(
+        &scratch_dir,
+        SCRATCH_ATTACHMENT_TTL,
+        SCRATCH_ATTACHMENT_MAX_BYTES,
+        SCRATCH_RESIZE_TEMP_TTL,
+    )
+    .await;
+    if let Some(map_lock) = LAST_SCRATCH_GC.get() {
+        let mut map = match map_lock.lock() {
+            Ok(g) => g,
+            Err(poisoned) => poisoned.into_inner(),
+        };
+        map.insert(scratch_dir, Instant::now());
+    }
+    stats
+}
+
 /// Cleans auto-downloaded temporary attachments (`scratch/m*`) older than 7 days or exceeding
-/// a 100 MB total budget (LRU by `mtime`), leaving user-created artifacts untouched.
+/// a 100 MB total budget (LRU by `mtime`), old `reply-*.md` archives (>7 days), and orphaned
+/// `.*.resize-*` temp files (>1 hour), leaving user-created artifacts untouched.
 pub(crate) async fn cleanup_old_scratch_attachments(scratch_dir: &Path) {
-    let _ = cleanup_old_scratch_attachments_with_limits(
+    let _ = cleanup_old_scratch_attachments_with_limits_ext(
         scratch_dir,
         SCRATCH_ATTACHMENT_TTL,
         SCRATCH_ATTACHMENT_MAX_BYTES,
+        SCRATCH_RESIZE_TEMP_TTL,
     )
     .await;
 }
 
+#[cfg(test)]
 async fn cleanup_old_scratch_attachments_with_limits(
     scratch_dir: &Path,
     ttl: Duration,
     max_bytes: u64,
+) -> (usize, u64) {
+    cleanup_old_scratch_attachments_with_limits_ext(
+        scratch_dir,
+        ttl,
+        max_bytes,
+        SCRATCH_RESIZE_TEMP_TTL,
+    )
+    .await
+}
+
+async fn cleanup_old_scratch_attachments_with_limits_ext(
+    scratch_dir: &Path,
+    ttl: Duration,
+    max_bytes: u64,
+    resize_temp_ttl: Duration,
 ) -> (usize, u64) {
     let Ok(mut entries) = tokio::fs::read_dir(scratch_dir).await else {
         return (0, 0);
@@ -618,7 +614,11 @@ async fn cleanup_old_scratch_attachments_with_limits(
         let Some(name_str) = file_name.to_str() else {
             continue;
         };
-        if !is_auto_downloaded_scratch_attachment(name_str) {
+        let is_resize_tmp = is_orphaned_resize_temp(name_str);
+        let is_reply_archive = !is_resize_tmp && is_overflow_reply_archive(name_str);
+        let is_auto_att =
+            !is_resize_tmp && !is_reply_archive && is_auto_downloaded_scratch_attachment(name_str);
+        if !is_resize_tmp && !is_reply_archive && !is_auto_att {
             continue;
         }
         let Ok(meta) = entry.metadata().await else {
@@ -630,12 +630,18 @@ async fn cleanup_old_scratch_attachments_with_limits(
         let modified = meta.modified().unwrap_or(SystemTime::UNIX_EPOCH);
         let age = now.duration_since(modified).unwrap_or(Duration::ZERO);
         let len = meta.len();
-        if age > ttl {
+
+        let expired = if is_resize_tmp {
+            age > resize_temp_ttl
+        } else {
+            age > ttl
+        };
+        if expired {
             if tokio::fs::remove_file(entry.path()).await.is_ok() {
                 removed_count += 1;
                 removed_bytes = removed_bytes.saturating_add(len);
             }
-        } else {
+        } else if is_auto_att {
             survivors.push((entry.path(), len, modified));
         }
     }
@@ -837,10 +843,9 @@ fn build_inline_preview_message(
 }
 
 /// Sends an inline UTF-8 preview or path notice when a file cannot be uploaded directly,
-/// propagating accurate `slots_already_used` so passive 5-slot budgeting never overflows into
-/// `40034128`. Returns the number of passive reply slots consumed.
+/// returning `(slots_consumed, limit_exhausted)` so callers can stop immediately on `40034128` / `40034105`.
 #[allow(clippy::too_many_arguments)]
-pub(crate) async fn send_file_fallback_notice_with_slots(
+async fn send_file_fallback_notice_checked(
     client: &QqClient,
     target: QqTarget<'_>,
     msg_id: &str,
@@ -848,7 +853,7 @@ pub(crate) async fn send_file_fallback_notice_with_slots(
     file_len: u64,
     reason_line: &str,
     slots_already_used: usize,
-) -> usize {
+) -> (usize, bool) {
     let file_name = path
         .file_name()
         .and_then(|n| n.to_str())
@@ -864,14 +869,16 @@ pub(crate) async fn send_file_fallback_notice_with_slots(
         return match reply_with_budget(client, target, msg_id, &msg, slots_already_used, 0, None)
             .await
         {
-            Ok((_, chunks_sent, _)) => chunks_sent,
+            Ok((_, chunks_sent, _)) => (chunks_sent, false),
             Err(err) => {
+                let exhausted = is_passive_or_proactive_limit_error(&err);
                 warn!(
                     path = %path.display(),
+                    exhausted,
                     error = %format!("{err:#}"),
                     "QQ inline text preview fallback failed"
                 );
-                0
+                (0, exhausted)
             }
         };
     }
@@ -882,16 +889,44 @@ pub(crate) async fn send_file_fallback_notice_with_slots(
         path.display()
     );
     match reply_with_budget(client, target, msg_id, &notice, slots_already_used, 0, None).await {
-        Ok((_, chunks_sent, _)) => chunks_sent,
+        Ok((_, chunks_sent, _)) => (chunks_sent, false),
         Err(err) => {
+            let exhausted = is_passive_or_proactive_limit_error(&err);
             warn!(
                 path = %path.display(),
+                exhausted,
                 error = %format!("{err:#}"),
                 "QQ file fallback notice failed"
             );
-            0
+            (0, exhausted)
         }
     }
+}
+
+/// Sends an inline UTF-8 preview or path notice when a file cannot be uploaded directly,
+/// propagating accurate `slots_already_used` so passive 5-slot budgeting never overflows into
+/// `40034128`. Returns the number of passive reply slots consumed.
+#[allow(clippy::too_many_arguments)]
+pub(crate) async fn send_file_fallback_notice_with_slots(
+    client: &QqClient,
+    target: QqTarget<'_>,
+    msg_id: &str,
+    path: &Path,
+    file_len: u64,
+    reason_line: &str,
+    slots_already_used: usize,
+) -> usize {
+    send_file_fallback_notice_checked(
+        client,
+        target,
+        msg_id,
+        path,
+        file_len,
+        reason_line,
+        slots_already_used,
+    )
+    .await
+    .0
 }
 
 async fn send_file_fallback_notice(
@@ -982,6 +1017,9 @@ pub(crate) async fn deliver_single_file(
                 error = %format!("{primary_err:#}"),
                 "QQ primary media upload failed"
             );
+            if is_passive_or_proactive_limit_error(&primary_err) {
+                return;
+            }
 
             if allows_generic_file_retry(route, primary, ext) {
                 match client
@@ -1007,6 +1045,9 @@ pub(crate) async fn deliver_single_file(
                             error = %format!("{fallback_err:#}"),
                             "QQ file_type=4 fallback also rejected"
                         );
+                        if is_passive_or_proactive_limit_error(&fallback_err) {
+                            return;
+                        }
                     }
                 }
             }
@@ -1153,12 +1194,14 @@ async fn upload_one_artifact_for_preupload(
     }
 }
 
-/// Validates and concurrently pre-uploads up to `MAX_AUTO_ARTIFACTS` files (`srv_send_msg: false`)
-/// so upload latency overlaps with text reply delivery while preserving deterministic send order.
-pub(crate) async fn prepare_qq_artifact_uploads(
+/// Validates and concurrently pre-uploads up to `max_uploads.min(MAX_AUTO_ARTIFACTS)` files
+/// (`srv_send_msg: false`) so upload latency overlaps with text reply delivery without wasting
+/// bandwidth/RAM on artifacts beyond the remaining passive reply slots.
+pub(crate) async fn prepare_qq_artifact_uploads_with_limit(
     client: &QqClient,
     target: QqTarget<'_>,
     paths: &[PathBuf],
+    max_uploads: usize,
 ) -> PreparedQqArtifacts {
     if paths.is_empty() {
         return PreparedQqArtifacts {
@@ -1167,6 +1210,7 @@ pub(crate) async fn prepare_qq_artifact_uploads(
         };
     }
 
+    let upload_cap = max_uploads.min(MAX_AUTO_ARTIFACTS);
     let mut ready_items: Vec<(usize, PreparedArtifactItem)> = Vec::new();
     let mut upload_jobs: Vec<(usize, PathBuf, u64)> = Vec::new();
     let mut delivered = 0usize;
@@ -1197,7 +1241,7 @@ pub(crate) async fn prepare_qq_artifact_uploads(
             continue;
         }
 
-        if delivered >= MAX_AUTO_ARTIFACTS {
+        if delivered >= upload_cap {
             skipped_overflow += 1;
             continue;
         }
@@ -1227,8 +1271,19 @@ pub(crate) async fn prepare_qq_artifact_uploads(
     }
 }
 
+/// Validates and concurrently pre-uploads up to `MAX_AUTO_ARTIFACTS` files (`srv_send_msg: false`).
+#[cfg(test)]
+pub(crate) async fn prepare_qq_artifact_uploads(
+    client: &QqClient,
+    target: QqTarget<'_>,
+    paths: &[PathBuf],
+) -> PreparedQqArtifacts {
+    prepare_qq_artifact_uploads_with_limit(client, target, paths, MAX_AUTO_ARTIFACTS).await
+}
+
 /// Sends prepared artifacts propagating accurate `slots_already_used` to inline preview /
 /// fallback notices, and returns how many passive reply slots were dispatched.
+/// Stops immediately if QQ reports passive/proactive limit exhaustion (`40034128` / `40034105`).
 pub(crate) async fn deliver_prepared_qq_artifacts_with_slots(
     client: &QqClient,
     target: QqTarget<'_>,
@@ -1239,12 +1294,13 @@ pub(crate) async fn deliver_prepared_qq_artifacts_with_slots(
     let scope = target.scope_key();
     let mut sent_count = 0usize;
     let mut used_slots = slots_already_used;
+    let mut limit_exhausted = false;
 
     for item in prepared.items {
         match item {
             PreparedArtifactItem::Sensitive { path, file_name } => {
                 warn!(path = %path.display(), "QQ chat: refusing to auto-send sensitive-looking artifact");
-                if let Ok((_, chunks, _)) = reply_with_budget(
+                match reply_with_budget(
                     client,
                     target,
                     msg_id,
@@ -1257,13 +1313,20 @@ pub(crate) async fn deliver_prepared_qq_artifacts_with_slots(
                 )
                 .await
                 {
-                    let delta = chunks.max(1);
-                    sent_count += delta;
-                    used_slots = used_slots.saturating_add(delta);
+                    Ok((_, chunks, _)) => {
+                        let delta = chunks.max(1);
+                        sent_count += delta;
+                        used_slots = used_slots.saturating_add(delta);
+                    }
+                    Err(err) if is_passive_or_proactive_limit_error(&err) => {
+                        limit_exhausted = true;
+                        break;
+                    }
+                    Err(_) => {}
                 }
             }
             PreparedArtifactItem::Empty { path, file_name } => {
-                if let Ok((_, chunks, _)) = reply_with_budget(
+                match reply_with_budget(
                     client,
                     target,
                     msg_id,
@@ -1277,21 +1340,32 @@ pub(crate) async fn deliver_prepared_qq_artifacts_with_slots(
                 )
                 .await
                 {
-                    let delta = chunks.max(1);
-                    sent_count += delta;
-                    used_slots = used_slots.saturating_add(delta);
+                    Ok((_, chunks, _)) => {
+                        let delta = chunks.max(1);
+                        sent_count += delta;
+                        used_slots = used_slots.saturating_add(delta);
+                    }
+                    Err(err) if is_passive_or_proactive_limit_error(&err) => {
+                        limit_exhausted = true;
+                        break;
+                    }
+                    Err(_) => {}
                 }
             }
             PreparedArtifactItem::Oversize { path, file_len } => {
                 let size_label = format_file_size_label(file_len);
                 let reason =
                     format!("超过 QQ 机器人 `file_data` 直传上限 (5 MB，当前 {size_label})");
-                let delta = send_file_fallback_notice_with_slots(
+                let (delta, exhausted) = send_file_fallback_notice_checked(
                     client, target, msg_id, &path, file_len, &reason, used_slots,
                 )
                 .await;
                 sent_count += delta;
                 used_slots = used_slots.saturating_add(delta);
+                if exhausted {
+                    limit_exhausted = true;
+                    break;
+                }
             }
             PreparedArtifactItem::Uploaded {
                 path,
@@ -1333,6 +1407,16 @@ pub(crate) async fn deliver_prepared_qq_artifacts_with_slots(
                         }
                     }
                     Err(err) => {
+                        if is_passive_or_proactive_limit_error(&err) {
+                            warn!(
+                                path = %path.display(),
+                                file_type = file_type.as_u8(),
+                                error = %format!("{err:#}"),
+                                "QQ passive/proactive reply limit reached during artifact delivery; stopping remaining artifacts"
+                            );
+                            limit_exhausted = true;
+                            break;
+                        }
                         warn!(
                             path = %path.display(),
                             file_type = file_type.as_u8(),
@@ -1342,12 +1426,16 @@ pub(crate) async fn deliver_prepared_qq_artifacts_with_slots(
                         let err_text = err.to_string();
                         let short_reason = truncate_chars(&err_text, 160);
                         let reason = format!("QQ 官方接口发送媒体失败 ({short_reason})");
-                        let delta = send_file_fallback_notice_with_slots(
+                        let (delta, exhausted) = send_file_fallback_notice_checked(
                             client, target, msg_id, &path, file_len, &reason, used_slots,
                         )
                         .await;
                         sent_count += delta;
                         used_slots = used_slots.saturating_add(delta);
+                        if exhausted {
+                            limit_exhausted = true;
+                            break;
+                        }
                     }
                 }
             }
@@ -1356,24 +1444,28 @@ pub(crate) async fn deliver_prepared_qq_artifacts_with_slots(
                 file_len,
                 reason,
             } => {
-                let delta = send_file_fallback_notice_with_slots(
+                let (delta, exhausted) = send_file_fallback_notice_checked(
                     client, target, msg_id, &path, file_len, &reason, used_slots,
                 )
                 .await;
                 sent_count += delta;
                 used_slots = used_slots.saturating_add(delta);
+                if exhausted {
+                    limit_exhausted = true;
+                    break;
+                }
             }
         }
     }
 
-    if prepared.skipped_overflow > 0 {
+    if prepared.skipped_overflow > 0 && !limit_exhausted && used_slots < QQ_PASSIVE_REPLY_LIMIT {
         let skipped = prepared.skipped_overflow;
         if let Ok((_, chunks, _)) = reply_with_budget(
             client,
             target,
             msg_id,
             &format!(
-                "ℹ️ 其余 {skipped} 个产物未自动发送（单轮上限 {MAX_AUTO_ARTIFACTS} 个），可使用 `/file <路径>` 按需获取。"
+                "ℹ️ 其余 {skipped} 个产物未自动发送（受 QQ 单轮被动回复上限限制），可使用 `/file <路径>` 按需获取。"
             ),
             used_slots,
             0,
@@ -2020,6 +2112,182 @@ mod tests {
                 .await;
         assert_eq!(png_paths, vec![cached_jpg]);
         assert_eq!(hits.load(Ordering::SeqCst), 1);
+
+        server.abort();
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn test_scratch_gc_prunes_old_reply_archives_and_orphaned_resize_temps() {
+        let dir =
+            std::env::temp_dir().join(format!("agygram_qq_gc_ext_test_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let scratch = dir.join("scratch");
+        std::fs::create_dir_all(&scratch).unwrap();
+
+        let old_reply = scratch.join("reply-old123.md");
+        let orphan_tmp = scratch.join(".mqq-photo.resize-99-1.jpg");
+        let user_file = scratch.join("keep_me.md");
+        std::fs::write(&old_reply, b"archived reply content").unwrap();
+        std::fs::write(&orphan_tmp, b"partial resize tmp").unwrap();
+        std::fs::write(&user_file, b"user notes").unwrap();
+
+        assert!(is_overflow_reply_archive("reply-old123.md"));
+        assert!(!is_overflow_reply_archive("keep_me.md"));
+        assert!(is_orphaned_resize_temp(".mqq-photo.resize-99-1.jpg"));
+        assert!(!is_orphaned_resize_temp("normal.jpg"));
+
+        // Sleep briefly and run with zero TTLs so both old reply archive & orphan temp expire.
+        tokio::time::sleep(Duration::from_millis(20)).await;
+        let (removed, freed) = cleanup_old_scratch_attachments_with_limits_ext(
+            &scratch,
+            Duration::from_millis(5),
+            1024 * 1024,
+            Duration::from_millis(5),
+        )
+        .await;
+        assert_eq!(removed, 2);
+        assert_eq!(
+            freed,
+            (b"archived reply content".len() + b"partial resize tmp".len()) as u64
+        );
+        assert!(!old_reply.exists());
+        assert!(!orphan_tmp.exists());
+        assert!(user_file.exists());
+
+        // `run_scratch_gc_now` succeeds cleanly on a workspace even when nothing is expired.
+        let (now_removed, now_freed) = run_scratch_gc_now(&dir.to_string_lossy()).await;
+        assert_eq!(now_removed, 0);
+        assert_eq!(now_freed, 0);
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn test_prepare_and_deliver_artifacts_cap_slots_and_break_on_40034128() {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let message_posts = Arc::new(AtomicUsize::new(0));
+        let mp_srv = message_posts.clone();
+
+        let server = tokio::spawn(async move {
+            loop {
+                let Ok((mut stream, _)) = listener.accept().await else {
+                    break;
+                };
+                let mp = mp_srv.clone();
+                tokio::spawn(async move {
+                    let mut buf = Vec::with_capacity(4096);
+                    let mut tmp = [0u8; 2048];
+                    let header_end;
+                    loop {
+                        let Ok(n) = stream.read(&mut tmp).await else {
+                            return;
+                        };
+                        if n == 0 {
+                            return;
+                        }
+                        buf.extend_from_slice(&tmp[..n]);
+                        if let Some(pos) = buf.windows(4).position(|w| w == b"\r\n\r\n") {
+                            header_end = pos + 4;
+                            break;
+                        }
+                    }
+                    let headers = String::from_utf8_lossy(&buf[..header_end]).to_string();
+                    let content_len = headers
+                        .lines()
+                        .find_map(|line| {
+                            let (k, v) = line.split_once(':')?;
+                            k.trim()
+                                .eq_ignore_ascii_case("content-length")
+                                .then(|| v.trim().parse::<usize>().ok())
+                                .flatten()
+                        })
+                        .unwrap_or(0);
+                    while buf.len() < header_end + content_len {
+                        let Ok(n) = stream.read(&mut tmp).await else {
+                            return;
+                        };
+                        if n == 0 {
+                            break;
+                        }
+                        buf.extend_from_slice(&tmp[..n]);
+                    }
+                    let req_line = headers.lines().next().unwrap_or("").to_string();
+                    let body = String::from_utf8_lossy(
+                        &buf[header_end..(header_end + content_len).min(buf.len())],
+                    )
+                    .to_string();
+
+                    let (status, resp_body) =
+                        if req_line.starts_with("POST /app/getAppAccessToken ") {
+                            (
+                                200,
+                                r#"{"access_token":"tok","expires_in":7200}"#.to_string(),
+                            )
+                        } else if req_line.contains("/files ") {
+                            (200, r#"{"file_info":"fi_cap"}"#.to_string())
+                        } else {
+                            mp.fetch_add(1, Ordering::SeqCst);
+                            if body.contains("msg_id") {
+                                (
+                                    400,
+                                    r#"{"code":40034128,"message":"passive limit reached"}"#
+                                        .to_string(),
+                                )
+                            } else {
+                                (
+                                    400,
+                                    r#"{"code":40034105,"message":"no proactive permission"}"#
+                                        .to_string(),
+                                )
+                            }
+                        };
+                    let raw = format!(
+                        "HTTP/1.1 {status} OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{resp_body}",
+                        resp_body.len()
+                    );
+                    let _ = stream.write_all(raw.as_bytes()).await;
+                    let _ = stream.shutdown().await;
+                });
+            }
+        });
+
+        let dir =
+            std::env::temp_dir().join(format!("agygram_qq_art_cap_test_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let f1 = dir.join("a.png");
+        let f2 = dir.join("b.png");
+        let f3 = dir.join("c.png");
+        std::fs::write(&f1, b"\x89PNG\r\na").unwrap();
+        std::fs::write(&f2, b"\x89PNG\r\nb").unwrap();
+        std::fs::write(&f3, b"\x89PNG\r\nc").unwrap();
+
+        let base = format!("http://{addr}");
+        let client = QqClient::new_for_test("id", "sec", &base, &base);
+        let prepared = prepare_qq_artifact_uploads_with_limit(
+            &client,
+            QqTarget::Group("g1"),
+            &[f1, f2, f3],
+            2,
+        )
+        .await;
+        assert_eq!(prepared.items.len(), 2);
+        assert_eq!(prepared.skipped_overflow, 1);
+
+        let sent = deliver_prepared_qq_artifacts_with_slots(
+            &client,
+            QqTarget::Group("g1"),
+            "m_exhausted",
+            prepared,
+            4,
+        )
+        .await;
+        assert_eq!(sent, 0);
+        // Must stop immediately after item 1's 40034128+40034105 (2 POSTs), NEVER sending fallback
+        // notices, item 2, or overflow notice!
+        assert_eq!(message_posts.load(Ordering::SeqCst), 2);
 
         server.abort();
         let _ = std::fs::remove_dir_all(&dir);

@@ -1,4 +1,4 @@
-use super::formatter::QqFormatter;
+use super::formatter::{QqFormatter, defang_qq_urls};
 #[cfg(test)]
 use super::types::UploadMediaRequest;
 use super::types::{
@@ -9,10 +9,11 @@ use super::types::{
 use anyhow::{Context, Result};
 use bytes::Bytes;
 use reqwest::header::{CONTENT_TYPE, RETRY_AFTER};
+use std::borrow::Cow;
 use std::fmt;
 use std::io::Write as _;
 use std::path::Path;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, OnceLock, RwLock};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use tokio::io::{AsyncReadExt, AsyncWriteExt, BufWriter};
@@ -21,12 +22,16 @@ use tracing::{debug, error, info, warn};
 
 const DEFAULT_TOKEN_BASE: &str = "https://bots.qq.com";
 const DEFAULT_API_BASE: &str = "https://api.sgroup.qq.com";
-const REQUEST_TIMEOUT: Duration = Duration::from_secs(30);
+const JSON_API_TIMEOUT: Duration = Duration::from_secs(20);
+const MEDIA_TRANSFER_TIMEOUT: Duration = Duration::from_secs(90);
 const CONNECT_TIMEOUT: Duration = Duration::from_secs(10);
 const TOKEN_REFRESH_MARGIN_SECS: u64 = 300;
 /// Once QQ rejects `msg_type=2` (Markdown) due to lack of permission and plain-text fallback
 /// succeeds, skip redundant Markdown round-trips for this window before re-probing.
 const MARKDOWN_DISABLE_TTL: Duration = Duration::from_secs(24 * 3600);
+/// Short-lived cache after QQ rejects a `msg_type=0` reply due to URL restrictions so subsequent
+/// replies pre-defang URLs in a single RTT without hitting redundant rejections.
+const URLS_BLOCKED_TTL: Duration = Duration::from_secs(600);
 const DOWNLOAD_MAX_RETRIES: usize = 2;
 const DOWNLOAD_RETRY_BACKOFF: Duration = Duration::from_millis(400);
 /// Bounded idempotent retries for transient 429/502/503/504 and transport blips on passive
@@ -109,9 +114,14 @@ pub(crate) struct QqClient {
     app_secret: String,
     token_base_url: String,
     api_base_url: String,
+    json_timeout: Duration,
+    media_timeout: Duration,
     token_cache: Arc<RwLock<Option<CachedToken>>>,
     token_refresh_lock: Arc<Mutex<()>>,
+    markdown_override: Arc<RwLock<Option<bool>>>,
     markdown_disabled_until: Arc<RwLock<Option<Instant>>>,
+    defang_urls: Arc<AtomicBool>,
+    urls_blocked_until: Arc<RwLock<Option<Instant>>>,
 }
 
 impl fmt::Debug for QqClient {
@@ -130,7 +140,6 @@ impl QqClient {
     pub(crate) fn new(app_id: String, app_secret: String, proxy_url: Option<&str>) -> Result<Self> {
         let mut builder = reqwest::Client::builder()
             .connect_timeout(CONNECT_TIMEOUT)
-            .timeout(REQUEST_TIMEOUT)
             .pool_idle_timeout(Duration::from_secs(90))
             .pool_max_idle_per_host(8)
             .tcp_keepalive(Duration::from_secs(60))
@@ -160,9 +169,14 @@ impl QqClient {
             app_secret,
             token_base_url,
             api_base_url,
+            json_timeout: JSON_API_TIMEOUT,
+            media_timeout: MEDIA_TRANSFER_TIMEOUT,
             token_cache: Arc::new(RwLock::new(None)),
             token_refresh_lock: Arc::new(Mutex::new(())),
+            markdown_override: Arc::new(RwLock::new(None)),
             markdown_disabled_until: Arc::new(RwLock::new(None)),
+            defang_urls: Arc::new(AtomicBool::new(true)),
+            urls_blocked_until: Arc::new(RwLock::new(None)),
         })
     }
 
@@ -175,7 +189,6 @@ impl QqClient {
     ) -> Self {
         let http = reqwest::Client::builder()
             .connect_timeout(Duration::from_secs(2))
-            .timeout(Duration::from_secs(5))
             .build()
             .expect("test HTTP client must build");
         Self {
@@ -184,20 +197,79 @@ impl QqClient {
             app_secret: app_secret.into(),
             token_base_url: token_base_url.into().trim_end_matches('/').to_string(),
             api_base_url: api_base_url.into().trim_end_matches('/').to_string(),
+            json_timeout: Duration::from_secs(5),
+            media_timeout: Duration::from_secs(5),
             token_cache: Arc::new(RwLock::new(None)),
             token_refresh_lock: Arc::new(Mutex::new(())),
+            markdown_override: Arc::new(RwLock::new(None)),
             markdown_disabled_until: Arc::new(RwLock::new(None)),
+            defang_urls: Arc::new(AtomicBool::new(true)),
+            urls_blocked_until: Arc::new(RwLock::new(None)),
         }
+    }
+
+    /// Configures an explicit override for QQ `msg_type=2` Markdown replies (`Some(false)` skips
+    /// probing completely; `Some(true)` prefers Markdown; `None` auto-probes with 24h fallback).
+    pub(crate) fn configure_markdown_override(&self, enabled: Option<bool>) {
+        let mut guard = match self.markdown_override.write() {
+            Ok(g) => g,
+            Err(poisoned) => poisoned.into_inner(),
+        };
+        *guard = enabled;
+    }
+
+    /// Enables or disables automatic URL defanging & retry on QQ `msg_type=0` URL rejections.
+    pub(crate) fn configure_defang_urls(&self, enabled: bool) {
+        self.defang_urls.store(enabled, Ordering::Relaxed);
+    }
+
+    #[inline]
+    #[must_use]
+    pub(crate) fn defang_urls_enabled(&self) -> bool {
+        self.defang_urls.load(Ordering::Relaxed)
     }
 
     #[inline]
     #[must_use]
     pub(crate) fn is_markdown_disabled(&self) -> bool {
+        let override_val = match self.markdown_override.read() {
+            Ok(g) => *g,
+            Err(poisoned) => *poisoned.into_inner(),
+        };
+        match override_val {
+            Some(false) => return true,
+            Some(true) => return false,
+            None => {}
+        }
         let guard = match self.markdown_disabled_until.read() {
             Ok(g) => g,
             Err(poisoned) => poisoned.into_inner(),
         };
         guard.is_some_and(|until| Instant::now() < until)
+    }
+
+    #[inline]
+    fn is_urls_blocked(&self) -> bool {
+        let guard = match self.urls_blocked_until.read() {
+            Ok(g) => g,
+            Err(poisoned) => poisoned.into_inner(),
+        };
+        guard.is_some_and(|until| Instant::now() < until)
+    }
+
+    fn mark_urls_blocked(&self) {
+        let mut guard = match self.urls_blocked_until.write() {
+            Ok(g) => g,
+            Err(poisoned) => poisoned.into_inner(),
+        };
+        let was_active = guard.is_some_and(|until| Instant::now() < until);
+        *guard = Some(Instant::now() + URLS_BLOCKED_TTL);
+        if !was_active {
+            info!(
+                cooldown_secs = URLS_BLOCKED_TTL.as_secs(),
+                "QQ msg_type=0 URLs blocked; caching short-lived pre-defang fast path"
+            );
+        }
     }
 
     fn mark_markdown_disabled(&self) {
@@ -281,6 +353,7 @@ impl QqClient {
         let resp = self
             .http
             .post(&url)
+            .timeout(self.json_timeout)
             .json(&body)
             .send()
             .await
@@ -407,7 +480,10 @@ impl QqClient {
         let url = format!("{}/gateway/bot", self.api_base_url);
         let resp = self
             .execute_authorized("get_gateway_url", |auth| {
-                self.http.get(&url).header("Authorization", auth)
+                self.http
+                    .get(&url)
+                    .timeout(self.json_timeout)
+                    .header("Authorization", auth)
             })
             .await
             .map_err(AuthorizedRequestError::into_anyhow)
@@ -483,6 +559,7 @@ impl QqClient {
                 .execute_authorized(context_label, |auth| {
                     self.http
                         .post(url)
+                        .timeout(self.json_timeout)
                         .header("Authorization", auth)
                         .header(CONTENT_TYPE, "application/json")
                         .body(body_bytes.clone())
@@ -600,6 +677,8 @@ impl QqClient {
     }
 
     /// Sends a plain-text passive reply directly (`msg_type=0`), skipping any Markdown probe RTT.
+    /// When `defang_urls` is enabled and QQ rejects the reply due to URL restrictions, automatically
+    /// defangs URLs and retries once with a fresh `msg_seq`, caching the URL block briefly.
     pub(crate) async fn send_plain_message_with_meta(
         &self,
         target: QqTarget<'_>,
@@ -612,10 +691,72 @@ impl QqClient {
             plain_text
         };
 
-        match self
-            .post_message_with_proactive_retry(target, OutgoingPayload::Text(plain_slice), msg_id)
-            .await?
-        {
+        let defang_enabled = self.defang_urls_enabled();
+        let (initial_text, already_defanged): (Cow<'_, str>, bool) =
+            if defang_enabled && self.is_urls_blocked() {
+                let defanged = defang_qq_urls(plain_slice);
+                if defanged != plain_slice {
+                    (Cow::Owned(defanged), true)
+                } else {
+                    (Cow::Borrowed(plain_slice), false)
+                }
+            } else {
+                (Cow::Borrowed(plain_slice), false)
+            };
+
+        let first_outcome = self
+            .post_message_with_proactive_retry(
+                target,
+                OutgoingPayload::Text(initial_text.as_ref()),
+                msg_id,
+            )
+            .await?;
+
+        let final_outcome = match first_outcome {
+            PostOutcome::Sent(meta) => return Ok(meta),
+            PostOutcome::Rejected {
+                status,
+                body,
+                passive_exhausted,
+            } => {
+                if !passive_exhausted
+                    && !already_defanged
+                    && defang_enabled
+                    && is_url_not_allowed_error(&body)
+                {
+                    let defanged = defang_qq_urls(plain_slice);
+                    if defanged != plain_slice {
+                        self.mark_urls_blocked();
+                        warn!(
+                            target = target.kind_label(),
+                            status = %status,
+                            error_body = %body,
+                            "QQ rejected plain message due to URL restriction; defanging URLs and retrying once"
+                        );
+                        self.post_message_with_proactive_retry(
+                            target,
+                            OutgoingPayload::Text(&defanged),
+                            msg_id,
+                        )
+                        .await?
+                    } else {
+                        PostOutcome::Rejected {
+                            status,
+                            body,
+                            passive_exhausted,
+                        }
+                    }
+                } else {
+                    PostOutcome::Rejected {
+                        status,
+                        body,
+                        passive_exhausted,
+                    }
+                }
+            }
+        };
+
+        match final_outcome {
             PostOutcome::Sent(meta) => Ok(meta),
             PostOutcome::Rejected {
                 status,
@@ -790,7 +931,7 @@ impl QqClient {
         }
 
         for attempt in 0..=DOWNLOAD_MAX_RETRIES {
-            let mut resp = match self.http.get(url).send().await {
+            let mut resp = match self.http.get(url).timeout(self.media_timeout).send().await {
                 Ok(r) => r,
                 Err(err) => {
                     if attempt < DOWNLOAD_MAX_RETRIES && is_retryable_download_error(&err) {
@@ -1054,6 +1195,7 @@ impl QqClient {
                 .execute_authorized("upload_media", |auth| {
                     self.http
                         .post(&files_url)
+                        .timeout(self.media_timeout)
                         .header("Authorization", auth)
                         .header(CONTENT_TYPE, "application/json")
                         .body(body.clone())
@@ -1245,7 +1387,10 @@ impl QqClient {
         let url = target.delete_message_url(&self.api_base_url, message_id);
         let resp = self
             .execute_authorized("delete_message", |auth| {
-                self.http.delete(&url).header("Authorization", auth)
+                self.http
+                    .delete(&url)
+                    .timeout(self.json_timeout)
+                    .header("Authorization", auth)
             })
             .await
             .map_err(AuthorizedRequestError::into_anyhow)
@@ -1475,6 +1620,47 @@ pub(crate) fn is_proactive_permission_error(body: &str) -> bool {
 pub(crate) fn is_passive_or_proactive_limit_error(err: &anyhow::Error) -> bool {
     let msg = err.to_string();
     msg.contains("40034128") || msg.contains("40034105")
+}
+
+/// Returns `true` when the QQ API body reports a URL-not-allowed rejection (`40034101`,
+/// `40034102`, `40034103`, `22009`, or an explicit URL-restriction error message).
+#[must_use]
+pub(crate) fn is_url_not_allowed_error(body: &str) -> bool {
+    let parsed = parse_qq_api_error(body);
+    if let Some(code) = parsed.as_ref().and_then(QqApiErrorResponse::error_code) {
+        if matches!(code, 40_034_101 | 40_034_102 | 40_034_103 | 22_009) {
+            return true;
+        }
+        if matches!(code, 40_034_128 | 40_034_105 | 11_298 | 100_017) {
+            return false;
+        }
+    }
+
+    let raw_msg = parsed
+        .as_ref()
+        .and_then(|e| e.message.as_deref())
+        .unwrap_or(body);
+    let lower = raw_msg.to_ascii_lowercase();
+    let mentions_url =
+        lower.contains("url") || raw_msg.contains("外链") || raw_msg.contains("链接");
+    if !mentions_url {
+        return false;
+    }
+
+    lower.contains("not allow")
+        || lower.contains("forbid")
+        || lower.contains("disallow")
+        || lower.contains("whitelist")
+        || lower.contains("ban")
+        || lower.contains("block")
+        || lower.contains("reject")
+        || lower.contains("invalid")
+        || lower.contains("limit")
+        || raw_msg.contains("不允许")
+        || raw_msg.contains("禁止")
+        || raw_msg.contains("不支持")
+        || raw_msg.contains("非法")
+        || raw_msg.contains("外链")
 }
 
 /// Returns `true` ONLY for explicit client-side "Markdown unsupported / no Markdown permission"
@@ -2574,5 +2760,113 @@ mod tests {
 
         server.abort();
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn plain_message_defangs_urls_on_url_rejection_retries_fresh_seq_and_caches() {
+        assert!(is_url_not_allowed_error(
+            r#"{"code":40034101,"message":"not allowed url"}"#
+        ));
+        assert!(is_url_not_allowed_error(
+            r#"{"code":22009,"message":"不允许发送URL"}"#
+        ));
+        assert!(is_url_not_allowed_error(
+            r#"{"message":"url is not allowed in message"}"#
+        ));
+        assert!(!is_url_not_allowed_error(
+            r#"{"code":40034128,"message":"passive limit"}"#
+        ));
+
+        let sent_bodies = Arc::new(std::sync::Mutex::new(Vec::<String>::new()));
+        let sb = sent_bodies.clone();
+        let (base_url, server) = spawn_mock_http(move |req_line, body| {
+            if req_line.starts_with("POST /app/getAppAccessToken ") {
+                (
+                    200,
+                    r#"{"access_token":"tok","expires_in":7200}"#.to_string(),
+                )
+            } else if req_line.starts_with("POST /v2/groups/g1/messages ") {
+                sb.lock().unwrap().push(body.clone());
+                if body.contains("https://") || body.contains("github.com") {
+                    (
+                        400,
+                        r#"{"code":40034101,"message":"不允许发送URL"}"#.to_string(),
+                    )
+                } else {
+                    (200, r#"{"id":"defanged_ok"}"#.to_string())
+                }
+            } else {
+                (404, "{}".to_string())
+            }
+        })
+        .await;
+
+        let client = QqClient::new_for_test("id", "sec", &base_url, &base_url);
+        client.configure_markdown_override(Some(false));
+        assert!(client.is_markdown_disabled());
+
+        // First message with raw URL triggers 40034101 -> defangs & retries once with fresh msg_seq.
+        let meta1 = client
+            .send_message_with_meta(
+                QqTarget::Group("g1"),
+                "仓库 https://github.com/d3intran/agygram",
+                "m_url_1",
+            )
+            .await
+            .expect("defang retry must recover from 40034101");
+        assert_eq!(meta1.id.as_deref(), Some("defanged_ok"));
+
+        // Second message hits the short-lived `urls_blocked_until` cache and pre-defangs in 1 RTT.
+        let meta2 = client
+            .send_plain_message_with_meta(
+                QqTarget::Group("g1"),
+                "文档 https://example.org/guide",
+                "m_url_2",
+            )
+            .await
+            .expect("cached url block must pre-defang on first attempt");
+        assert_eq!(meta2.id.as_deref(), Some("defanged_ok"));
+
+        {
+            let bodies = sent_bodies.lock().unwrap();
+            assert_eq!(bodies.len(), 3);
+            let first_val: serde_json::Value = serde_json::from_str(&bodies[0]).unwrap();
+            let retry_val: serde_json::Value = serde_json::from_str(&bodies[1]).unwrap();
+            let third_val: serde_json::Value = serde_json::from_str(&bodies[2]).unwrap();
+            assert_eq!(first_val["msg_type"], 0);
+            assert_eq!(retry_val["msg_type"], 0);
+            assert_ne!(
+                first_val["msg_seq"], retry_val["msg_seq"],
+                "defanged retry must use a fresh msg_seq"
+            );
+            assert!(
+                retry_val["content"]
+                    .as_str()
+                    .unwrap()
+                    .contains("github\u{2024}com/d3intran/agygram")
+            );
+            assert!(
+                third_val["content"]
+                    .as_str()
+                    .unwrap()
+                    .contains("example\u{2024}org/guide")
+            );
+        }
+
+        // When defang_urls is explicitly disabled, URL rejection returns Err without retrying.
+        let client_no_defang = QqClient::new_for_test("id", "sec", &base_url, &base_url);
+        client_no_defang.configure_defang_urls(false);
+        assert!(
+            client_no_defang
+                .send_plain_message_with_meta(
+                    QqTarget::Group("g1"),
+                    "仓库 https://github.com/d3intran/agygram",
+                    "m_url_3",
+                )
+                .await
+                .is_err()
+        );
+
+        server.abort();
     }
 }

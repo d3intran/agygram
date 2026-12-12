@@ -85,6 +85,10 @@ pub struct ChatSession {
     /// True while an invisible background auto-compaction holds `is_running` for this chat.
     #[serde(skip)]
     pub is_bg_compacting: bool,
+    /// Set when an active user turn is cancelled via `/cancel` (or dropped before delivery) so
+    /// the next prompt informs the model that the user never saw the cancelled reply.
+    #[serde(skip)]
+    pub pending_cancel_notice: bool,
     #[serde(default = "default_true")]
     pub is_first_turn: bool,
     #[serde(skip)]
@@ -202,6 +206,7 @@ impl ChatSession {
             orchestrator_executor: None,
             is_running: false,
             is_bg_compacting: false,
+            pending_cancel_notice: false,
             is_first_turn: true,
             active_pid: None,
             detached_pids: Vec::new(),
@@ -423,7 +428,16 @@ pub(crate) enum BgCompactAttempt {
 /// RAII permit representing one active global `agy` execution slot across Telegram and QQ.
 #[derive(Debug)]
 pub struct ExecSlotGuard {
-    _permit: Option<OwnedSemaphorePermit>,
+    permit: Option<OwnedSemaphorePermit>,
+}
+
+impl ExecSlotGuard {
+    /// Consumes the guard and yields the underlying semaphore permit so detached background
+    /// drainers can hold the concurrency slot until the detached task finishes.
+    #[must_use]
+    pub fn into_permit(self) -> Option<OwnedSemaphorePermit> {
+        self.permit
+    }
 }
 
 /// Cross-platform runtime activity snapshot across Telegram and QQ chats.
@@ -473,7 +487,7 @@ pub struct SessionManager {
     save_dirty: Arc<AtomicBool>,
     save_notify: Arc<Notify>,
     save_worker_started: Arc<AtomicBool>,
-    turn_notify: Arc<Notify>,
+    turn_notifies: Arc<std::sync::Mutex<FxHashMap<i64, Arc<Notify>>>>,
     pending_compacts: Arc<std::sync::Mutex<FxHashMap<i64, (u64, CancellationToken)>>>,
     exec_semaphore: Option<Arc<Semaphore>>,
     max_concurrent_agy: usize,
@@ -855,7 +869,7 @@ impl SessionManager {
             save_dirty: Arc::new(AtomicBool::new(false)),
             save_notify: Arc::new(Notify::new()),
             save_worker_started: Arc::new(AtomicBool::new(false)),
-            turn_notify: Arc::new(Notify::new()),
+            turn_notifies: Arc::new(std::sync::Mutex::new(FxHashMap::default())),
             pending_compacts: Arc::new(std::sync::Mutex::new(FxHashMap::default())),
             exec_semaphore: build_exec_semaphore(DEFAULT_MAX_CONCURRENT_AGY),
             max_concurrent_agy: DEFAULT_MAX_CONCURRENT_AGY,
@@ -888,7 +902,7 @@ impl SessionManager {
             save_dirty: Arc::new(AtomicBool::new(false)),
             save_notify: Arc::new(Notify::new()),
             save_worker_started: Arc::new(AtomicBool::new(false)),
-            turn_notify: Arc::new(Notify::new()),
+            turn_notifies: Arc::new(std::sync::Mutex::new(FxHashMap::default())),
             pending_compacts: Arc::new(std::sync::Mutex::new(FxHashMap::default())),
             exec_semaphore: build_exec_semaphore(DEFAULT_MAX_CONCURRENT_AGY),
             max_concurrent_agy: DEFAULT_MAX_CONCURRENT_AGY,
@@ -1243,7 +1257,7 @@ impl SessionManager {
                 false
             }
         };
-        self.turn_notify.notify_waiters();
+        self.notify_turn_released(chat_id);
         if should_save {
             self.schedule_save();
         }
@@ -1289,11 +1303,52 @@ impl SessionManager {
         map.get(&chat_id).is_some_and(|s| s.is_running)
     }
 
-    /// Claim the chat for one turn, waiting up to `timeout` via [`Notify`] if busy.
+    fn turn_notify_for(&self, chat_id: i64) -> Arc<Notify> {
+        let mut map = match self.turn_notifies.lock() {
+            Ok(g) => g,
+            Err(poisoned) => poisoned.into_inner(),
+        };
+        if map.len() > 256 && !map.contains_key(&chat_id) {
+            map.retain(|_, n| Arc::strong_count(n) > 1);
+        }
+        map.entry(chat_id)
+            .or_insert_with(|| Arc::new(Notify::new()))
+            .clone()
+    }
+
+    fn notify_turn_released(&self, chat_id: i64) {
+        let notify = {
+            let map = match self.turn_notifies.lock() {
+                Ok(g) => g,
+                Err(poisoned) => poisoned.into_inner(),
+            };
+            map.get(&chat_id).cloned()
+        };
+        if let Some(n) = notify {
+            n.notify_one();
+        }
+    }
+
+    fn notify_all_turns_shutdown(&self) {
+        let notifies: Vec<Arc<Notify>> = {
+            let map = match self.turn_notifies.lock() {
+                Ok(g) => g,
+                Err(poisoned) => poisoned.into_inner(),
+            };
+            map.values().cloned().collect()
+        };
+        for n in notifies {
+            n.notify_waiters();
+        }
+    }
+
+    /// Claim the chat for one turn, waiting up to `timeout` via per-chat [`Notify`] with fair
+    /// single-waiter (`notify_one`) wakeups instead of thundering-herd broadcasts.
     pub async fn begin_turn_with_timeout(&self, chat_id: i64, timeout: Duration) -> Option<u64> {
+        let notify = self.turn_notify_for(chat_id);
         let deadline = tokio::time::Instant::now() + timeout;
         loop {
-            let notified = self.turn_notify.notified();
+            let notified = notify.notified();
             tokio::pin!(notified);
             // Register as a waiter before checking `begin_turn` so a concurrent release cannot
             // land between the check and the await.
@@ -1361,7 +1416,7 @@ impl SessionManager {
             }
         };
         if released {
-            self.turn_notify.notify_waiters();
+            self.notify_turn_released(chat_id);
         }
     }
 
@@ -1397,6 +1452,7 @@ impl SessionManager {
         self.mutate_and_save(chat_id, false, |session| {
             session.conversation_epoch += 1;
             session.conversation_id = None;
+            session.pending_cancel_notice = false;
             session.is_first_turn = true;
             session.turn_count = 0;
             session.total_input_chars = 0;
@@ -1473,6 +1529,7 @@ impl SessionManager {
         });
         self.mutate_and_save(chat_id, true, |session| {
             session.conversation_epoch += 1;
+            session.pending_cancel_notice = false;
             session.is_first_turn = false;
             session.conversation_id = clean_conv;
             session.turn_count = 0;
@@ -1763,7 +1820,7 @@ impl SessionManager {
             (snap, pid_info.0, pid_info.1, pid_info.2)
         };
 
-        self.turn_notify.notify_waiters();
+        self.notify_turn_released(chat_id);
 
         if outcome.detached {
             let dead_older: Vec<(u64, u32)> = older_detached
@@ -1825,6 +1882,73 @@ impl SessionManager {
         })
         .await;
         crate::executor::evict_chat_worker(chat_id).await;
+    }
+
+    pub async fn remove_extra_dir(&self, chat_id: i64, dir: &str) -> bool {
+        let removed = self
+            .mutate_and_save(chat_id, false, |session| {
+                let before = session.extra_dirs.len();
+                session.extra_dirs.retain(|d| d != dir);
+                session.extra_dirs.len() < before
+            })
+            .await
+            .unwrap_or(false);
+        if removed {
+            crate::executor::evict_chat_worker(chat_id).await;
+        }
+        removed
+    }
+
+    /// Marks or clears `pending_cancel_notice` for `chat_id` (in-memory only).
+    pub async fn set_pending_cancel_notice(&self, chat_id: i64, value: bool) {
+        let mut map = self.sessions.write().await;
+        if let Some(session) = map.get_mut(&chat_id) {
+            session.pending_cancel_notice = value;
+        }
+    }
+
+    /// Atomically consumes and clears `pending_cancel_notice` for `chat_id`.
+    pub async fn take_pending_cancel_notice(&self, chat_id: i64) -> bool {
+        let mut map = self.sessions.write().await;
+        let Some(session) = map.get_mut(&chat_id) else {
+            return false;
+        };
+        std::mem::take(&mut session.pending_cancel_notice)
+    }
+
+    /// Resets `is_first_turn` and prompt-dedup/compaction markers after `agy` auto-recovers a
+    /// stale or pruned conversation ID as a fresh conversation.
+    pub async fn record_conversation_auto_reset(
+        &self,
+        chat_id: i64,
+        generation: u64,
+        new_conv_id: Option<&str>,
+    ) -> Option<ChatSession> {
+        let clean_conv = new_conv_id
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_string);
+        let snapshot = {
+            let mut map = self.sessions.write().await;
+            let session = map.get_mut(&chat_id)?;
+            if session.generation != generation
+                || session.conversation_epoch != session.turn_started_epoch
+            {
+                return None;
+            }
+            session.conversation_id = clean_conv;
+            session.is_first_turn = true;
+            session.last_system_prompt_hash = None;
+            session.last_voice_guide_injected = false;
+            session.last_widget_guide_injected = false;
+            session.last_auto_compact_turn = None;
+            session.last_auto_compact_attempt_turn = None;
+            session.last_compact_hint_turn = 0;
+            session.last_compact_hint_tokens = 0;
+            session.clone()
+        };
+        self.schedule_save();
+        Some(snapshot)
     }
 
     #[allow(dead_code)]
@@ -1923,12 +2047,12 @@ impl SessionManager {
     #[must_use]
     pub fn try_acquire_exec_slot(&self) -> Option<ExecSlotGuard> {
         let Some(ref sem) = self.exec_semaphore else {
-            return Some(ExecSlotGuard { _permit: None });
+            return Some(ExecSlotGuard { permit: None });
         };
         Arc::clone(sem)
             .try_acquire_owned()
             .ok()
-            .map(|p| ExecSlotGuard { _permit: Some(p) })
+            .map(|p| ExecSlotGuard { permit: Some(p) })
     }
 
     /// Acquires one global `agy` execution slot (bounded by `max_concurrent_agy`; unlimited when `0`).
@@ -1941,14 +2065,14 @@ impl SessionManager {
             return None;
         }
         let Some(ref sem) = self.exec_semaphore else {
-            return Some(ExecSlotGuard { _permit: None });
+            return Some(ExecSlotGuard { permit: None });
         };
         if let Some(token) = cancel {
             tokio::select! {
                 biased;
                 () = token.cancelled() => None,
                 permit = Arc::clone(sem).acquire_owned() => {
-                    permit.ok().map(|p| ExecSlotGuard { _permit: Some(p) })
+                    permit.ok().map(|p| ExecSlotGuard { permit: Some(p) })
                 }
             }
         } else {
@@ -1956,7 +2080,7 @@ impl SessionManager {
                 .acquire_owned()
                 .await
                 .ok()
-                .map(|p| ExecSlotGuard { _permit: Some(p) })
+                .map(|p| ExecSlotGuard { permit: Some(p) })
         }
     }
 
@@ -2027,7 +2151,7 @@ impl SessionManager {
             all
         };
 
-        self.turn_notify.notify_waiters();
+        self.notify_all_turns_shutdown();
 
         let mut signaled = 0usize;
         for pid in pids {
@@ -2084,6 +2208,7 @@ impl SessionManager {
                 return (None, false);
             };
             let was_flag_running = session.is_running;
+            let was_user_turn = session.is_running && !session.is_bg_compacting;
             let fg_pid = session.active_pid.take();
             let detached_pids: Vec<u32> = session
                 .detached_pids
@@ -2095,11 +2220,14 @@ impl SessionManager {
             session.generation += 1;
             session.is_running = false;
             session.is_bg_compacting = false;
+            if was_user_turn {
+                session.pending_cancel_notice = true;
+            }
             (was_flag_running, fg_pid, detached_pids)
         };
 
         if was_flag_running {
-            self.turn_notify.notify_waiters();
+            self.notify_turn_released(chat_id);
         }
 
         let grace = Duration::from_secs(5);
@@ -3646,6 +3774,135 @@ mod tests {
         let idle = mgr.get_idle_conversations().await;
         assert_eq!(idle, vec![(999, "tg-conv-1".to_string())]);
 
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn pending_cancel_notice_sets_on_active_cancel_and_consumes_once() {
+        let dir = std::env::temp_dir().join(format!(
+            "agygram_pending_cancel_notice_{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let mgr = SessionManager::with_storage_path(
+            dir.to_string_lossy().into_owned(),
+            String::new(),
+            "accept-edits".into(),
+            dir.join("sessions.json"),
+        );
+
+        // Cancelling an idle chat must NOT set pending_cancel_notice.
+        let _ = mgr.get_or_create(701).await;
+        let (_, was_running) = mgr.cancel_task(701).await;
+        assert!(!was_running);
+        assert!(!mgr.take_pending_cancel_notice(701).await);
+
+        // Cancelling an active user turn sets pending_cancel_notice and consumes once.
+        let _g = mgr.begin_turn(701).await.unwrap();
+        let (_, was_running) = mgr.cancel_task(701).await;
+        assert!(was_running);
+        assert!(mgr.get_or_create(701).await.pending_cancel_notice);
+        assert!(mgr.take_pending_cancel_notice(701).await);
+        assert!(
+            !mgr.take_pending_cancel_notice(701).await,
+            "pending_cancel_notice must clear once consumed"
+        );
+
+        // `/new` and `/resume` clear any stale pending_cancel_notice.
+        let _g2 = mgr.begin_turn(701).await.unwrap();
+        mgr.cancel_task(701).await;
+        mgr.reset_conversation(701).await;
+        assert!(!mgr.take_pending_cancel_notice(701).await);
+
+        let _g3 = mgr.begin_turn(701).await.unwrap();
+        mgr.cancel_task(701).await;
+        mgr.resume_conversation(701, Some("conv-new".into())).await;
+        assert!(!mgr.take_pending_cancel_notice(701).await);
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn per_chat_notify_one_wakes_only_matching_chat_and_auto_reset_clears_prompt_state() {
+        let dir = std::env::temp_dir().join(format!("agygram_fair_notify_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let mgr = Arc::new(
+            SessionManager::with_storage_path(
+                dir.to_string_lossy().into_owned(),
+                String::new(),
+                "accept-edits".into(),
+                dir.join("sessions.json"),
+            )
+            .with_max_concurrent_agy(1),
+        );
+
+        let g_a = mgr.begin_turn(801).await.unwrap();
+        let g_b = mgr.begin_turn(802).await.unwrap();
+
+        let mgr_b = mgr.clone();
+        let waiter_b = tokio::spawn(async move {
+            mgr_b
+                .begin_turn_with_timeout(802, Duration::from_secs(2))
+                .await
+        });
+        let mgr_a = mgr.clone();
+        let waiter_a = tokio::spawn(async move {
+            mgr_a
+                .begin_turn_with_timeout(801, Duration::from_millis(80))
+                .await
+        });
+
+        tokio::time::sleep(Duration::from_millis(20)).await;
+        // Releasing chat 802 must wake waiter_b directly even while waiter_a is waiting on 801.
+        mgr.release_turn(802, g_b).await;
+        let g_b2 = waiter_b.await.unwrap().expect("chat 802 waiter must wake");
+        assert!(waiter_a.await.unwrap().is_none(), "chat 801 stays busy");
+
+        // Verify record_conversation_auto_reset clears prompt hash & resets is_first_turn.
+        mgr.finish_turn(
+            802,
+            g_b2,
+            TurnOutcome {
+                conversation_id: Some("old-conv".into()),
+                status: "SUCCESS",
+                input_chars: 10,
+                output_chars: 10,
+                usage: None,
+                usage_is_cumulative: false,
+                context_tokens: Some(1000),
+                num_turns: Some(1),
+                saw_checkpoint: false,
+                system_prompt_sent: true,
+                injected_system_prompt_hash: Some(42),
+                injected_voice_guide: true,
+                injected_widget_guide: true,
+                duration_seconds: Some(1.0),
+                detached: false,
+            },
+        )
+        .await
+        .unwrap();
+        let reset = mgr
+            .record_conversation_auto_reset(802, g_b2, Some("fresh-conv"))
+            .await
+            .expect("auto reset applies to current generation");
+        assert_eq!(reset.conversation_id.as_deref(), Some("fresh-conv"));
+        assert!(reset.is_first_turn);
+        assert_eq!(reset.last_system_prompt_hash, None);
+        assert!(!reset.last_voice_guide_injected);
+        assert!(!reset.last_widget_guide_injected);
+
+        // Verify ExecSlotGuard::into_permit keeps concurrency slot held until permit drops.
+        let slot = mgr.try_acquire_exec_slot().expect("slot 1 available");
+        assert!(mgr.try_acquire_exec_slot().is_none(), "slot 1 busy");
+        let permit = slot.into_permit().expect("owned permit");
+        assert!(mgr.try_acquire_exec_slot().is_none(), "permit still held");
+        drop(permit);
+        assert!(mgr.try_acquire_exec_slot().is_some(), "slot freed on drop");
+
+        mgr.release_turn(801, g_a).await;
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

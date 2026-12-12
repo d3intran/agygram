@@ -1,3 +1,4 @@
+use crate::artifacts::validate_explicit_file_path;
 use crate::bot::callbacks::{
     apply_model_and_effort, build_card_hub, build_effort_card, build_history_card, build_mode_card,
     build_model_family_card, build_onboarding_card, build_session_card, encode_agent_callback,
@@ -21,10 +22,11 @@ use crate::models::{
     trigger_background_model_refresh_if_stale,
 };
 use crate::quota::QuotaFetcher;
-use crate::session::{SessionManager, resolve_user_path};
+use crate::session::{ChatSession, SessionManager, resolve_user_path};
 use crate::text;
 use std::borrow::Cow;
 use std::fmt::Write as _;
+use std::path::PathBuf;
 use std::str::FromStr;
 use std::sync::Arc;
 use teloxide::prelude::*;
@@ -99,7 +101,9 @@ pub enum Command {
     Sandbox(String),
     #[command(description = "查看或绑定 CLI 工程 (/project [<name> | clear])")]
     Project(String),
-    #[command(description = "查看或设置思考力度 (/effort low | medium | high | xhigh | max)")]
+    #[command(
+        description = "查看或设置思考力度 (/effort none | low | medium | high | xhigh | max)"
+    )]
     Effort(String),
     #[command(description = "查看或切换执行模式 (/mode auto | accept-edits | plan)")]
     Mode(String),
@@ -115,6 +119,8 @@ pub enum Command {
     Cancel,
     #[command(description = "触发原生上下文压缩 (/compact [<压缩焦点>])")]
     Compact(String),
+    #[command(description = "清理历史会话备份并回收 scratch 临时文件")]
+    Cleanup,
     #[command(description = "控制思考过程展示 (/thinking [on|off|default])")]
     Thinking(String),
     #[command(description = "切换云端代理执行模式 (/remote [on|off|toggle])")]
@@ -172,6 +178,7 @@ impl Command {
             Self::File(_) => "file",
             Self::Cancel => "cancel",
             Self::Compact(_) => "compact",
+            Self::Cleanup => "cleanup",
             Self::Thinking(_) => "thinking",
             Self::Remote(_) => "remote",
             Self::Voice(_) => "voice",
@@ -222,7 +229,9 @@ pub async fn command_handler(
             )
             .await?;
         }
-        Command::Resume(arg) => handle_resume(&bot, msg.chat.id, &session_mgr, &arg).await?,
+        Command::Resume(arg) => {
+            handle_resume(&bot, msg.chat.id, &session_mgr, &runtime, &arg).await?;
+        }
         Command::History => handle_history(&bot, msg.chat.id).await?,
         Command::Plan => handle_brain_doc(&bot, msg.chat.id, &session_mgr, true).await?,
         Command::Walkthrough => handle_brain_doc(&bot, msg.chat.id, &session_mgr, false).await?,
@@ -264,6 +273,7 @@ pub async fn command_handler(
         Command::Compact(arg) => {
             return Box::pin(handle_compact(bot, msg, config, session_mgr, runtime, &arg)).await;
         }
+        Command::Cleanup => handle_cleanup(&bot, msg.chat.id, &session_mgr).await?,
         Command::Thinking(arg) => handle_thinking(&bot, msg.chat.id, &session_mgr, &arg).await?,
         Command::Remote(arg) => handle_remote(&bot, msg.chat.id, &session_mgr, &arg).await?,
         Command::Voice(text_arg) => {
@@ -311,6 +321,7 @@ async fn handle_help(bot: &Bot, chat_id: ChatId) -> ResponseResult<()> {
         • /card 或 /widget : QuickJS 交互卡片与离线小游戏中心\n\
         • /new 或 /reset : 开启全新对话 (重置上下文与统计)\n\
         • /compact <code>[&lt;焦点&gt;]</code> : 触发原生上下文压缩 (CHECKPOINT)\n\
+        • /cleanup : 清理过期会话备份并回收 scratch 临时文件\n\
         • /resume <code>[&lt;ID&gt;]</code> : 恢复/接续历史对话\n\
         • /history : 查看 VPS 历史会话列表并一键接续\n\
         • /cancel : 紧急终止正在运行的任务并释放锁\n\
@@ -334,7 +345,7 @@ async fn handle_help(bot: &Bot, chat_id: ChatId) -> ResponseResult<()> {
         <b>🤖 模型与运行参数：</b>\n\
         • /model <code>[&lt;名称/序号/别名&gt;]</code> : 打开模型家族选择器或直接切换 (如 <code>neon</code>, <code>h2</code>, <code>carbon</code>, <code>argon</code>, <code>flash</code>, <code>orch</code>, <code>opus</code>, <code>sonnet</code>, <code>oss</code>)\n\
         • /models : 实时拉取 <code>agy models</code> 并按家族分组展示\n\
-        • /effort <code>[&lt;level&gt;]</code> : 设置思考力度 (<code>low</code> / <code>medium</code> / <code>high</code> / <code>xhigh</code> / <code>max</code>)\n\
+        • /effort <code>[&lt;level&gt;]</code> : 设置思考力度 (<code>none</code> / <code>low</code> / <code>medium</code> / <code>high</code> / <code>xhigh</code> / <code>max</code>)\n\
         • /thinking <code>[on|off|default]</code> : 控制思考过程展示 (<code>showThinking</code>)\n\
         • /remote <code>[on|off|toggle]</code> : 切换云端代理执行模式 (<code>--remote-agent</code>)\n\
         • /mode <code>[&lt;mode&gt;]</code> : 切换执行模式 (<code>auto</code> / <code>accept-edits</code> / <code>plan</code>)\n\
@@ -382,12 +393,15 @@ async fn handle_resume(
     bot: &Bot,
     chat_id: ChatId,
     session_mgr: &SessionManager,
+    runtime: &BotRuntime,
     arg: &str,
 ) -> ResponseResult<()> {
     let trimmed = arg.trim();
     if trimmed.is_empty() {
         let recents = AgyExecutor::list_recent_conversations(8).await;
         if recents.is_empty() {
+            runtime.cancel_chat_turn(chat_id.0).await;
+            session_mgr.cancel_task(chat_id.0).await;
             session_mgr.resume_conversation(chat_id.0, None).await;
             send_html(
                 bot,
@@ -416,6 +430,8 @@ async fn handle_resume(
         )
         .await?;
     } else {
+        runtime.cancel_chat_turn(chat_id.0).await;
+        session_mgr.cancel_task(chat_id.0).await;
         session_mgr
             .resume_conversation(chat_id.0, Some(trimmed.to_string()))
             .await;
@@ -1233,7 +1249,7 @@ async fn handle_effort(
             send_html(
                 bot,
                 chat_id,
-                "⚠️ 无效的思考力度。支持的值为: <code>low</code>, <code>medium</code>, <code>high</code>, <code>xhigh</code>, <code>max</code>",
+                "⚠️ 无效的思考力度。支持的值为: <code>none</code>, <code>low</code>, <code>medium</code>, <code>high</code>, <code>xhigh</code>, <code>max</code>",
             )
             .await
         }
@@ -1398,6 +1414,55 @@ async fn handle_system(
     }
 }
 
+const TG_FILE_USAGE_HTML: &str = "⚠️ 请提供当前工作区内的文件路径，例如 <code>/file scratch/report.pdf</code> 或 <code>/file README.md</code>";
+
+#[derive(Debug, PartialEq, Eq)]
+pub(crate) enum TgFileValidationError {
+    NotFound,
+    Blocked(&'static str),
+    TooLarge { path: PathBuf, bytes: u64 },
+}
+
+/// Resolves and validates a user-supplied `/file` path against the session's allowed workspace
+/// roots via [`validate_explicit_file_path`], blocking path escapes, dotfiles, sensitive files,
+/// executable binaries, and uploads over Telegram's 50 MB Bot API cap.
+pub(crate) async fn resolve_and_validate_tg_file_path(
+    raw_path: &str,
+    session: &ChatSession,
+) -> Result<(PathBuf, u64), TgFileValidationError> {
+    let workspace = session.get_valid_workspace();
+    let file_path = resolve_user_path(raw_path, &workspace);
+
+    if text::looks_sensitive(raw_path) || text::looks_sensitive(&file_path.to_string_lossy()) {
+        return Err(TgFileValidationError::Blocked(
+            "安全限制：禁止发送敏感凭证、密钥或系统配置文件",
+        ));
+    }
+
+    let mut allowed_roots = vec![
+        PathBuf::from(&workspace),
+        PathBuf::from(&workspace).join("scratch"),
+    ];
+    allowed_roots.extend(session.extra_dirs.iter().map(PathBuf::from));
+
+    match validate_explicit_file_path(&file_path, &allowed_roots).await {
+        Ok(validated) => {
+            let meta = tokio::fs::metadata(&validated)
+                .await
+                .map_err(|_| TgFileValidationError::NotFound)?;
+            if meta.len() > MAX_UPLOAD_BYTES {
+                return Err(TgFileValidationError::TooLarge {
+                    path: validated,
+                    bytes: meta.len(),
+                });
+            }
+            Ok((validated, meta.len()))
+        }
+        Err("文件不存在或无法访问") => Err(TgFileValidationError::NotFound),
+        Err(reason) => Err(TgFileValidationError::Blocked(reason)),
+    }
+}
+
 async fn handle_file(
     bot: &Bot,
     chat_id: ChatId,
@@ -1406,40 +1471,47 @@ async fn handle_file(
 ) -> ResponseResult<()> {
     let path_trimmed = path.trim();
     if path_trimmed.is_empty() {
-        return send_html(
-            bot,
-            chat_id,
-            "⚠️ 请提供 VPS 文件的路径，如 <code>/file config.toml</code> 或 <code>/file ~/.config/agygram/config.toml</code>",
-        )
-        .await;
+        return send_html(bot, chat_id, TG_FILE_USAGE_HTML).await;
     }
 
     let session = session_mgr.get_or_create(chat_id.0).await;
-    let file_path = resolve_user_path(path_trimmed, &session.workspace);
-
-    match tokio::fs::metadata(&file_path).await {
-        Ok(meta) if meta.is_file() => {
-            if meta.len() > MAX_UPLOAD_BYTES {
-                let mb = meta.len() as f64 / 1_048_576.0;
-                return send_html(
-                    bot,
-                    chat_id,
-                    format!(
-                        "⚠️ <b>文件过大无法发送</b>\n<code>{}</code> 约 <code>{mb:.1} MB</code>，超过 Bot API 的 50 MB 上传上限。",
-                        text::escape_html(&file_path.to_string_lossy())
-                    ),
-                )
-                .await;
-            }
+    match resolve_and_validate_tg_file_path(path_trimmed, &session).await {
+        Ok((validated, _size)) => {
             let caption =
-                format_file_caption("📄", "来自 VPS 的文件", &file_path.to_string_lossy());
-            bot.send_document(chat_id, teloxide::types::InputFile::file(&file_path))
+                format_file_caption("📄", "来自 VPS 的文件", &validated.to_string_lossy());
+            bot.send_document(chat_id, teloxide::types::InputFile::file(&validated))
                 .caption(caption)
                 .parse_mode(ParseMode::Html)
                 .await?;
             Ok(())
         }
-        Ok(_) | Err(_) => {
+        Err(TgFileValidationError::TooLarge { path: p, bytes }) => {
+            let mb = bytes as f64 / 1_048_576.0;
+            send_html(
+                bot,
+                chat_id,
+                format!(
+                    "⚠️ <b>文件过大无法发送</b>\n<code>{}</code> 约 <code>{mb:.1} MB</code>，超过 Bot API 的 50 MB 上传上限。",
+                    text::escape_html(&p.to_string_lossy())
+                ),
+            )
+            .await
+        }
+        Err(TgFileValidationError::Blocked(reason)) => {
+            warn!(
+                chat_id = chat_id.0,
+                raw_path = path_trimmed,
+                reason,
+                "Blocked Telegram /file request via validate_explicit_file_path"
+            );
+            send_html(
+                bot,
+                chat_id,
+                format!("🔒 <b>拒绝发送该文件：</b>{}", text::escape_html(reason)),
+            )
+            .await
+        }
+        Err(TgFileValidationError::NotFound) => {
             send_html(
                 bot,
                 chat_id,
@@ -1451,6 +1523,80 @@ async fn handle_file(
             .await
         }
     }
+}
+
+fn format_tg_cleanup_bytes(bytes: u64) -> String {
+    if bytes >= 1024 * 1024 {
+        format!("{:.1} MB", bytes as f64 / (1024.0 * 1024.0))
+    } else if bytes >= 1024 {
+        format!("{:.1} KB", bytes as f64 / 1024.0)
+    } else {
+        format!("{bytes} B")
+    }
+}
+
+fn format_tg_cleanup_html(
+    compact_res: &anyhow::Result<String>,
+    clean_res: &anyhow::Result<String>,
+    removed_files: usize,
+    freed_bytes: u64,
+) -> String {
+    let format_step = |res: &anyhow::Result<String>| -> String {
+        match res {
+            Ok(out) => {
+                let trimmed = out.trim();
+                if trimmed.is_empty() {
+                    "已完成".to_string()
+                } else {
+                    text::escape_html(&text::truncate_chars(trimmed, 240)).into_owned()
+                }
+            }
+            Err(err) => format!(
+                "失败 (<code>{}</code>)",
+                text::escape_html(&text::truncate_chars(&format!("{err:#}"), 140))
+            ),
+        }
+    };
+    format!(
+        "🧹 <b>存储清理完成</b>\n\n\
+        • <b>会话压缩 (<code>compact</code>)</b>: {}\n\
+        • <b>旧会话清理 (<code>30d / keep 20</code>)</b>: {}\n\
+        • <b><code>scratch/</code> 临时文件回收</b>: 删除 <code>{}</code> 个文件，释放 <code>{}</code>",
+        format_step(compact_res),
+        format_step(clean_res),
+        removed_files,
+        format_tg_cleanup_bytes(freed_bytes),
+    )
+}
+
+async fn handle_cleanup(
+    bot: &Bot,
+    chat_id: ChatId,
+    session_mgr: &SessionManager,
+) -> ResponseResult<()> {
+    let wait_msg = bot
+        .send_message(
+            chat_id,
+            "🧹 <i>正在压缩历史会话、清理旧会话与回收 scratch 临时文件...</i>",
+        )
+        .parse_mode(ParseMode::Html)
+        .await?;
+
+    let session = session_mgr.get_or_create(chat_id.0).await;
+    let workspace = session.get_valid_workspace();
+
+    let ((compact_res, clean_res), (removed_files, freed_bytes)) = tokio::join!(
+        async {
+            let compact = crate::executor::compact_agy_conversations().await;
+            let clean = crate::executor::clean_agy_conversations("30d", 20).await;
+            (compact, clean)
+        },
+        crate::qq::media::run_scratch_gc_now(&workspace),
+    );
+
+    let html = format_tg_cleanup_html(&compact_res, &clean_res, removed_files, freed_bytes);
+    edit_or_send_html_chunks(bot, chat_id, wait_msg.id, &html, None).await;
+    Ok(())
 }
 
 async fn handle_cancel(
@@ -1795,6 +1941,7 @@ mod tests {
         assert!(cmds.iter().any(|c| c.command == "/quota"));
         assert!(cmds.iter().any(|c| c.command == "/status"));
         assert!(cmds.iter().any(|c| c.command == "/compact"));
+        assert!(cmds.iter().any(|c| c.command == "/cleanup"));
         assert!(cmds.iter().any(|c| c.command == "/thinking"));
         assert!(cmds.iter().any(|c| c.command == "/remote"));
         for c in cmds {
@@ -1846,6 +1993,7 @@ mod tests {
         assert_eq!(Command::Models.name(), "models");
         assert_eq!(Command::Cancel.name(), "cancel");
         assert_eq!(Command::Compact(String::new()).name(), "compact");
+        assert_eq!(Command::Cleanup.name(), "cleanup");
         assert_eq!(Command::Card(String::new()).name(), "card");
         assert_eq!(Command::Voice(String::new()).name(), "voice");
     }
@@ -1856,5 +2004,113 @@ mod tests {
         let cap = format_file_caption("📄", "来自 VPS 的文件", &long_path);
         assert!(cap.chars().count() <= 1024);
         assert!(cap.ends_with("...</code>"));
+    }
+
+    #[tokio::test]
+    async fn tg_file_validation_blocks_arbitrary_sensitive_hidden_and_binary_paths() {
+        assert!(!TG_FILE_USAGE_HTML.contains(".config/agygram"));
+
+        let base =
+            std::env::temp_dir().join(format!("agygram_tg_file_sec_test_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&base);
+        let ws = base.join("ws");
+        let extra = base.join("extra");
+        let outside = base.join("outside");
+        std::fs::create_dir_all(ws.join("scratch")).unwrap();
+        std::fs::create_dir_all(ws.join(".ssh")).unwrap();
+        std::fs::create_dir_all(&extra).unwrap();
+        std::fs::create_dir_all(&outside).unwrap();
+
+        let ok_readme = ws.join("README.md");
+        let ok_scratch = ws.join("scratch").join("report.pdf");
+        let ok_extra = extra.join("notes.txt");
+        let secret_key = ws.join(".ssh").join("id_rsa");
+        let dot_env = ws.join(".env");
+        let outside_file = outside.join("secret.txt");
+        let elf_bin = ws.join("agygram");
+
+        std::fs::write(&ok_readme, b"# README").unwrap();
+        std::fs::write(&ok_scratch, b"%PDF-1.4").unwrap();
+        std::fs::write(&ok_extra, b"extra notes").unwrap();
+        std::fs::write(&secret_key, b"PRIVATE KEY").unwrap();
+        std::fs::write(&dot_env, b"TOKEN=123").unwrap();
+        std::fs::write(&outside_file, b"outside").unwrap();
+        std::fs::write(&elf_bin, b"\x7fELF\x02\x01\x01\x00").unwrap();
+
+        let mut session = ChatSession::new(
+            ws.to_string_lossy().into_owned(),
+            String::new(),
+            "accept-edits".into(),
+            "high".into(),
+        );
+        session
+            .extra_dirs
+            .push(extra.to_string_lossy().into_owned());
+
+        let (resolved_readme, sz) = resolve_and_validate_tg_file_path("README.md", &session)
+            .await
+            .expect("workspace file allowed");
+        assert_eq!(resolved_readme, ok_readme.canonicalize().unwrap());
+        assert_eq!(sz, 8);
+
+        let (resolved_scratch, _) =
+            resolve_and_validate_tg_file_path("scratch/report.pdf", &session)
+                .await
+                .expect("scratch file allowed");
+        assert_eq!(resolved_scratch, ok_scratch.canonicalize().unwrap());
+
+        let (resolved_extra, _) =
+            resolve_and_validate_tg_file_path(&ok_extra.to_string_lossy(), &session)
+                .await
+                .expect("extra_dir file allowed");
+        assert_eq!(resolved_extra, ok_extra.canonicalize().unwrap());
+
+        for blocked in [
+            "~/.config/agygram/config.toml",
+            ".ssh/id_rsa",
+            ".env",
+            "/etc/passwd",
+            "../outside/secret.txt",
+            "agygram",
+        ] {
+            let err = resolve_and_validate_tg_file_path(blocked, &session)
+                .await
+                .unwrap_err();
+            assert!(
+                matches!(err, TgFileValidationError::Blocked(_)),
+                "expected Blocked for {blocked}, got {err:?}"
+            );
+        }
+
+        #[cfg(unix)]
+        {
+            let link = ws.join("escape_link.txt");
+            std::os::unix::fs::symlink(&outside_file, &link).unwrap();
+            let err = resolve_and_validate_tg_file_path("escape_link.txt", &session)
+                .await
+                .unwrap_err();
+            assert!(matches!(err, TgFileValidationError::Blocked(_)));
+        }
+
+        let missing = resolve_and_validate_tg_file_path("does_not_exist.md", &session)
+            .await
+            .unwrap_err();
+        assert_eq!(missing, TgFileValidationError::NotFound);
+
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn tg_cleanup_html_escapes_output_and_formats_freed_bytes() {
+        let html = format_tg_cleanup_html(
+            &Ok("compacted <3> & saved 10 MB".to_string()),
+            &Err(anyhow::anyhow!("lock <busy>")),
+            4,
+            1536,
+        );
+        assert!(html.contains("compacted &lt;3&gt; &amp; saved 10 MB"));
+        assert!(html.contains("lock &lt;busy&gt;"));
+        assert!(html.contains("<code>4</code>"));
+        assert!(html.contains("<code>1.5 KB</code>"));
     }
 }

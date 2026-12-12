@@ -13,7 +13,7 @@ use std::time::{Duration, Instant};
 use thiserror::Error;
 use tokio::sync::{Mutex, RwLock};
 
-const AGY_USER_AGENT: &str = "AntigravityCLI/1.5.17";
+const AGY_USER_AGENT: &str = "AntigravityCLI/1.5.29";
 
 /// Both `/usage` and the interactive status card hit the quota endpoints, so a few rapid clicks
 /// used to mean a fresh upstream request every time. 5-minute TTL keeps 5h/weekly quotas fresh
@@ -265,11 +265,28 @@ pub struct QuotaBucket {
     pub remaining_fraction: Option<f64>,
 }
 
-/// Envelope of `agy -p /quota --output-format json`.
+/// Envelope of `agy usage --json` (and legacy `agy -p /quota --output-format json`).
 #[derive(Deserialize, Debug, Clone)]
 struct AgyPrintResponse {
     #[serde(default)]
     command: Option<AgyCommandPayload>,
+}
+
+fn parse_quota_cli_output(stdout: &[u8], label: &str) -> Result<QuotaSummaryResponse> {
+    if let Ok(resp) = serde_json::from_slice::<AgyPrintResponse>(stdout)
+        && let Some(data) = resp.command.and_then(|c| c.data)
+    {
+        if !has_quota_data(&data) {
+            anyhow::bail!("`{label}` returned no quota groups");
+        }
+        return Ok(data);
+    }
+    let direct: QuotaSummaryResponse = serde_json::from_slice(stdout)
+        .with_context(|| format!("`{label}` output was not the expected JSON envelope"))?;
+    if !has_quota_data(&direct) {
+        anyhow::bail!("`{label}` returned no quota groups");
+    }
+    Ok(direct)
 }
 
 #[derive(Deserialize, Debug, Clone)]
@@ -967,49 +984,66 @@ impl QuotaFetcher {
         None
     }
 
-    /// Queries quota via `agy -p /quota --output-format json` (serialized behind
-    /// [`metadata_cli_lock`] with process-group kill on timeout).
+    /// Queries quota via `agy usage --json` (falling back to legacy `agy -p /quota --output-format json`
+    /// on older CLI builds), serialized behind [`metadata_cli_lock`] with process-group kill on timeout.
     ///
     /// # Errors
     /// Returns an error if `agy` fails to run, times out, exits non-zero, or returns empty quota data.
     pub async fn fetch_quota_from_cli() -> Result<QuotaSummaryResponse> {
-        let output = run_metadata_cli_command(
+        let output =
+            run_metadata_cli_command(&["usage", "--json"], Duration::from_secs(20), "agy usage")
+                .await?;
+
+        if output.status.success() {
+            return parse_quota_cli_output(&output.stdout, "agy usage --json");
+        }
+
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        let stderr_trimmed = stderr.trim();
+        if output.status.code() == Some(2) {
+            anyhow::bail!(
+                "`agy usage --json` 返回 exit code 2（当前处于 API Key 认证模式，不支持 OAuth 配额查询）{}",
+                if stderr_trimmed.is_empty() {
+                    String::new()
+                } else {
+                    format!(": {stderr_trimmed}")
+                }
+            );
+        }
+
+        tracing::debug!(
+            code = ?output.status.code(),
+            stderr = %stderr_trimmed,
+            "`agy usage --json` failed; trying legacy `agy -p /quota --output-format json`"
+        );
+        let legacy_output = run_metadata_cli_command(
             &["-p", "/quota", "--output-format", "json"],
             Duration::from_secs(20),
             "agy -p /quota",
         )
         .await?;
 
-        if !output.status.success() {
-            let stderr = String::from_utf8_lossy(&output.stderr);
-            let stderr_trimmed = stderr.trim();
-            if output.status.code() == Some(2) {
+        if !legacy_output.status.success() {
+            let legacy_stderr = String::from_utf8_lossy(&legacy_output.stderr);
+            let legacy_trimmed = legacy_stderr.trim();
+            if legacy_output.status.code() == Some(2) {
                 anyhow::bail!(
                     "`agy -p /quota` 返回 exit code 2（当前处于 API Key 认证模式，不支持 OAuth 配额查询）{}",
-                    if stderr_trimmed.is_empty() {
+                    if legacy_trimmed.is_empty() {
                         String::new()
                     } else {
-                        format!(": {stderr_trimmed}")
+                        format!(": {legacy_trimmed}")
                     }
                 );
             }
             anyhow::bail!(
-                "`agy -p /quota` exited with {:?}: {}",
+                "`agy usage --json` exited with {:?} ({stderr_trimmed}); legacy `agy -p /quota` exited with {:?}: {legacy_trimmed}",
                 output.status.code(),
-                stderr_trimmed
+                legacy_output.status.code(),
             );
         }
 
-        let resp: AgyPrintResponse = serde_json::from_slice(&output.stdout)
-            .context("`agy -p /quota` output was not the expected JSON envelope")?;
-        let data = resp
-            .command
-            .and_then(|c| c.data)
-            .context("`agy -p /quota` returned no command.data")?;
-        if !has_quota_data(&data) {
-            anyhow::bail!("`agy -p /quota` returned no quota groups");
-        }
-        Ok(data)
+        parse_quota_cli_output(&legacy_output.stdout, "agy -p /quota")
     }
 
     /// Queries remaining AI credits via `agy -p /credits --output-format json` (serialized behind
@@ -1617,5 +1651,44 @@ mod tests {
             ov.button_pct(QuotaPool::ThirdParty).as_deref(),
             Some("100%")
         );
+    }
+
+    #[test]
+    fn parse_quota_cli_output_supports_usage_envelope_and_direct_shape() {
+        assert_eq!(AGY_USER_AGENT, "AntigravityCLI/1.5.29");
+
+        let usage_envelope = br#"{
+            "conversation_id": "",
+            "status": "SUCCESS",
+            "command": {
+                "name": "usage",
+                "data": {
+                    "groups": [{
+                        "name": "Gemini Models",
+                        "buckets": [{
+                            "id": "gemini-5h",
+                            "name": "Five Hour Limit Remaining",
+                            "window": "5h",
+                            "remaining_fraction": 0.65
+                        }]
+                    }]
+                }
+            }
+        }"#;
+        let parsed = parse_quota_cli_output(usage_envelope, "agy usage --json")
+            .expect("agy usage --json envelope parses");
+        assert_eq!(parsed.groups.len(), 1);
+        assert_eq!(
+            parsed.groups[0].display_name.as_deref(),
+            Some("Gemini Models")
+        );
+
+        let direct = br#"{"groups":[{"name":"Claude and GPT models","buckets":[{"id":"3p-5h","name":"5h","remaining_fraction":0.9}]}]}"#;
+        let parsed_direct =
+            parse_quota_cli_output(direct, "agy usage --json").expect("direct JSON parses");
+        assert_eq!(parsed_direct.groups.len(), 1);
+
+        assert!(parse_quota_cli_output(br#"{"groups":[]}"#, "agy usage --json").is_err());
+        assert!(parse_quota_cli_output(b"not json", "agy usage --json").is_err());
     }
 }

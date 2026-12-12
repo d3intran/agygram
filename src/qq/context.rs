@@ -6,12 +6,17 @@ use super::types::{MessageAttachment, MessageReference, MessageScene, MsgElement
 use crate::config::Config;
 use crate::text::{take_chars, truncate_chars};
 use rustc_hash::FxHashMap;
+use serde::{Deserialize, Serialize};
 use std::borrow::Cow;
 use std::collections::VecDeque;
 use std::fmt::Write as _;
 use std::path::{Path, PathBuf};
+#[cfg(not(test))]
+use std::sync::atomic::AtomicBool;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Mutex as StdMutex, OnceLock, RwLock as StdRwLock};
+#[cfg(not(test))]
+use std::time::Duration;
 use tracing::warn;
 
 const FNV1A_OFFSET_BASIS: u64 = 0xcbf2_9ce4_8422_2325;
@@ -19,11 +24,15 @@ const FNV1A_PRIME: u64 = 0x0000_0100_0000_01b3;
 
 const MAX_CACHED_SCOPES: usize = 64;
 const MAX_MESSAGES_PER_SCOPE: usize = 200;
+const MAX_PERSISTED_MESSAGES_PER_SCOPE: usize = 50;
+#[cfg(not(test))]
+const CONTEXT_CACHE_PERSIST_DEBOUNCE: Duration = Duration::from_secs(5);
 const MAX_CACHED_TEXT_CHARS: usize = 1200;
 /// Cap quoted text when replying to the bot's own message (already present in transcript history)
-/// while always preserving attached local file paths.
+/// while always preserving attached local file paths and mentioned file paths.
 const MAX_SELF_QUOTE_TEXT_CHARS: usize = 200;
 const SELF_ASSISTANT_SENDER: &str = "AI 助手";
+const FALLBACK_HISTORY_SENDER: &str = "历史消息";
 const MAX_NICKNAME_CHARS: usize = 16;
 const MAX_STORED_NICKNAMES: usize = 2048;
 
@@ -88,6 +97,107 @@ struct ScopeRingStore {
     scopes: FxHashMap<String, VecDeque<CachedQqMessage>>,
 }
 
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+struct PersistedQqMessage {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    msg_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    ref_idx: Option<String>,
+    #[serde(default)]
+    sender_label: String,
+    #[serde(default)]
+    text: String,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    local_files: Vec<PathBuf>,
+}
+
+#[derive(Debug, Default, Serialize, Deserialize)]
+struct PersistedContextCache {
+    #[serde(default)]
+    scope_order: Vec<String>,
+    #[serde(default)]
+    scopes: FxHashMap<String, Vec<PersistedQqMessage>>,
+}
+
+impl ScopeRingStore {
+    fn to_persisted(&self) -> PersistedContextCache {
+        let mut scope_order = Vec::with_capacity(self.scope_order.len().min(MAX_CACHED_SCOPES));
+        let mut scopes = FxHashMap::default();
+        for scope in self.scope_order.iter().take(MAX_CACHED_SCOPES) {
+            if let Some(ring) = self.scopes.get(scope) {
+                let start = ring.len().saturating_sub(MAX_PERSISTED_MESSAGES_PER_SCOPE);
+                let msgs: Vec<PersistedQqMessage> = ring
+                    .iter()
+                    .skip(start)
+                    .map(|m| PersistedQqMessage {
+                        msg_id: m.msg_id.clone(),
+                        ref_idx: m.ref_idx.clone(),
+                        sender_label: m.sender_label.clone(),
+                        text: m.text.clone(),
+                        local_files: m.local_files.clone(),
+                    })
+                    .collect();
+                if !msgs.is_empty() {
+                    scope_order.push(scope.clone());
+                    scopes.insert(scope.clone(), msgs);
+                }
+            }
+        }
+        PersistedContextCache {
+            scope_order,
+            scopes,
+        }
+    }
+
+    fn from_persisted(mut persisted: PersistedContextCache) -> Self {
+        let mut store = Self::default();
+        let mut ordered_keys: Vec<String> = persisted.scope_order;
+        for key in persisted.scopes.keys() {
+            if !ordered_keys.contains(key) {
+                ordered_keys.push(key.clone());
+            }
+        }
+        for scope in ordered_keys {
+            if store.scope_order.len() >= MAX_CACHED_SCOPES {
+                break;
+            }
+            let scope_trimmed = scope.trim();
+            if scope_trimmed.is_empty() || store.scopes.contains_key(scope_trimmed) {
+                continue;
+            }
+            let Some(raw_msgs) = persisted.scopes.remove(&scope) else {
+                continue;
+            };
+            let start = raw_msgs
+                .len()
+                .saturating_sub(MAX_PERSISTED_MESSAGES_PER_SCOPE);
+            let mut ring = VecDeque::with_capacity(raw_msgs.len().saturating_sub(start));
+            for m in raw_msgs.into_iter().skip(start) {
+                let norm_id = normalize_opt_id(m.msg_id.as_deref());
+                let norm_ref = normalize_opt_id(m.ref_idx.as_deref());
+                if norm_id.is_none() && norm_ref.is_none() {
+                    continue;
+                }
+                let clipped_text =
+                    truncate_chars(m.text.trim(), MAX_CACHED_TEXT_CHARS).into_owned();
+                ring.push_back(CachedQqMessage {
+                    msg_id: norm_id,
+                    ref_idx: norm_ref,
+                    sender_label: m.sender_label.trim().to_string(),
+                    text: clipped_text,
+                    local_files: m.local_files,
+                    remote_attachments: Vec::new(),
+                });
+            }
+            if !ring.is_empty() {
+                store.scope_order.push_back(scope_trimmed.to_string());
+                store.scopes.insert(scope_trimmed.to_string(), ring);
+            }
+        }
+        store
+    }
+}
+
 /// A recent inbound or outbound QQ message indexed by `msg_id` and `ref_idx` (`msg_idx` / `ext_info.ref_idx`)
 /// so subsequent quote-replies can resolve both text and local/remote media attachments.
 #[derive(Debug, Clone)]
@@ -115,6 +225,13 @@ static NICKNAMES_CACHE: OnceLock<StdRwLock<NicknameStore>> = OnceLock::new();
 static NICKNAMES_SAVE_LOCK: OnceLock<StdMutex<()>> = OnceLock::new();
 static NICKNAMES_SAVE_SEQ: AtomicU64 = AtomicU64::new(0);
 static MESSAGE_CONTEXT_CACHE: OnceLock<StdRwLock<ScopeRingStore>> = OnceLock::new();
+static CONTEXT_CACHE_SAVE_SEQ: AtomicU64 = AtomicU64::new(0);
+#[cfg(not(test))]
+static CONTEXT_CACHE_SAVE_LOCK: OnceLock<StdMutex<()>> = OnceLock::new();
+#[cfg(not(test))]
+static CONTEXT_CACHE_DIRTY: AtomicBool = AtomicBool::new(false);
+#[cfg(not(test))]
+static CONTEXT_CACHE_FLUSH_SCHEDULED: AtomicBool = AtomicBool::new(false);
 
 #[inline]
 fn fnv1a_64_ascii_upper(s: &str) -> u64 {
@@ -373,16 +490,21 @@ pub(crate) fn strip_leading_qq_mention(raw: &str, strip_ascii_space_at: bool) ->
         {
             let token = &after_at[..ws_idx];
             let ws_ch = after_at[ws_idx..].chars().next();
+            let rest_after_ws =
+                after_at[ws_idx..].trim_start_matches([' ', '\t', '\u{2005}', '\u{00A0}']);
             let is_qq_sep = matches!(ws_ch, Some('\u{2005}' | '\u{00A0}'));
-            let is_allowed_sep =
-                is_qq_sep || (strip_ascii_space_at && matches!(ws_ch, Some(' ' | '\t')));
+            let is_ascii_space_before_cmd =
+                matches!(ws_ch, Some(' ' | '\t')) && rest_after_ws.starts_with('/');
+            let is_allowed_sep = is_qq_sep
+                || is_ascii_space_before_cmd
+                || (strip_ascii_space_at && matches!(ws_ch, Some(' ' | '\t')));
             if is_allowed_sep
                 && !token.is_empty()
                 && token.chars().count() <= 32
                 && !token.contains('@')
                 && !token.starts_with('/')
             {
-                s = after_at[ws_idx..].trim_start_matches([' ', '\t', '\u{2005}', '\u{00A0}']);
+                s = rest_after_ws;
                 continue;
             }
         }
@@ -484,8 +606,135 @@ pub(crate) fn sanitize_qq_face_tags(input: &str) -> Cow<'_, str> {
     Cow::Owned(out)
 }
 
+#[cfg(not(test))]
+fn default_context_cache_path() -> PathBuf {
+    Config::get_config_dir().join("qq_context_cache.json")
+}
+
+fn load_context_cache_from_disk(path: &Path) -> ScopeRingStore {
+    let Ok(raw) = std::fs::read_to_string(path) else {
+        return ScopeRingStore::default();
+    };
+    match serde_json::from_str::<PersistedContextCache>(&raw) {
+        Ok(persisted) => ScopeRingStore::from_persisted(persisted),
+        Err(err) => {
+            warn!(
+                path = %path.display(),
+                error = %err,
+                "Failed to parse qq_context_cache.json; starting with empty quote cache"
+            );
+            ScopeRingStore::default()
+        }
+    }
+}
+
+fn persist_context_cache_snapshot_unlocked(snapshot: &PersistedContextCache, path: &Path) {
+    if let Some(parent) = path.parent()
+        && let Err(err) = std::fs::create_dir_all(parent)
+    {
+        warn!(dir = %parent.display(), error = %err, "Failed to create qq_context_cache directory");
+        return;
+    }
+    let Ok(json) = serde_json::to_string(snapshot) else {
+        return;
+    };
+    let seq = CONTEXT_CACHE_SAVE_SEQ.fetch_add(1, Ordering::Relaxed);
+    let tmp = path.with_file_name(format!("qq_context_cache.tmp-{}-{seq}", std::process::id()));
+    if let Err(err) = write_private_file(&tmp, json.as_bytes()) {
+        warn!(path = %tmp.display(), error = %err, "Failed to write qq_context_cache temp file");
+        return;
+    }
+    if let Err(err) = std::fs::rename(&tmp, path) {
+        warn!(path = %path.display(), error = %err, "Failed to atomically replace qq_context_cache.json");
+        let _ = std::fs::remove_file(&tmp);
+    }
+}
+
+#[cfg(not(test))]
+fn context_cache_save_lock() -> &'static StdMutex<()> {
+    CONTEXT_CACHE_SAVE_LOCK.get_or_init(|| StdMutex::new(()))
+}
+
+#[cfg(not(test))]
+fn persist_latest_context_cache(path: &Path) {
+    let _save_guard = match context_cache_save_lock().lock() {
+        Ok(g) => g,
+        Err(poisoned) => poisoned.into_inner(),
+    };
+    let snapshot = {
+        let store = match context_store_lock().read() {
+            Ok(g) => g,
+            Err(poisoned) => poisoned.into_inner(),
+        };
+        store.to_persisted()
+    };
+    persist_context_cache_snapshot_unlocked(&snapshot, path);
+}
+
+#[cfg(not(test))]
+fn schedule_context_cache_persist() {
+    CONTEXT_CACHE_DIRTY.store(true, Ordering::Release);
+    if CONTEXT_CACHE_FLUSH_SCHEDULED
+        .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
+        .is_err()
+    {
+        return;
+    }
+    if let Ok(rt) = tokio::runtime::Handle::try_current() {
+        rt.spawn(async move {
+            loop {
+                tokio::time::sleep(CONTEXT_CACHE_PERSIST_DEBOUNCE).await;
+                if CONTEXT_CACHE_DIRTY.swap(false, Ordering::AcqRel) {
+                    let path = default_context_cache_path();
+                    let _ =
+                        tokio::task::spawn_blocking(move || persist_latest_context_cache(&path))
+                            .await;
+                }
+                if !CONTEXT_CACHE_DIRTY.load(Ordering::Acquire) {
+                    CONTEXT_CACHE_FLUSH_SCHEDULED.store(false, Ordering::Release);
+                    if CONTEXT_CACHE_DIRTY.load(Ordering::Acquire)
+                        && CONTEXT_CACHE_FLUSH_SCHEDULED
+                            .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
+                            .is_ok()
+                    {
+                        continue;
+                    }
+                    break;
+                }
+            }
+        });
+    } else {
+        CONTEXT_CACHE_FLUSH_SCHEDULED.store(false, Ordering::Release);
+        if CONTEXT_CACHE_DIRTY.swap(false, Ordering::AcqRel) {
+            persist_latest_context_cache(&default_context_cache_path());
+        }
+    }
+}
+
+#[cfg(test)]
+fn schedule_context_cache_persist() {}
+
+/// Flushes any pending debounced quote-context cache writes synchronously on gateway shutdown.
+pub(crate) fn flush_context_cache_now() {
+    #[cfg(not(test))]
+    {
+        if CONTEXT_CACHE_DIRTY.swap(false, Ordering::AcqRel) {
+            persist_latest_context_cache(&default_context_cache_path());
+        }
+    }
+}
+
 fn context_store_lock() -> &'static StdRwLock<ScopeRingStore> {
-    MESSAGE_CONTEXT_CACHE.get_or_init(|| StdRwLock::new(ScopeRingStore::default()))
+    MESSAGE_CONTEXT_CACHE.get_or_init(|| {
+        #[cfg(not(test))]
+        {
+            StdRwLock::new(load_context_cache_from_disk(&default_context_cache_path()))
+        }
+        #[cfg(test)]
+        {
+            StdRwLock::new(ScopeRingStore::default())
+        }
+    })
 }
 
 fn normalize_opt_id(raw: Option<&str>) -> Option<String> {
@@ -502,7 +751,14 @@ fn ids_match(entry: &CachedQqMessage, needle: &str) -> bool {
     entry.ref_idx.as_deref() == Some(needle) || entry.msg_id.as_deref() == Some(needle)
 }
 
-/// Inserts or updates a recent inbound/outbound message in the bounded per-scope ring buffer.
+#[inline]
+fn is_meaningful_sender_label(label: &str) -> bool {
+    let trimmed = label.trim();
+    !trimmed.is_empty() && trimmed != FALLBACK_HISTORY_SENDER
+}
+
+/// Inserts or updates a recent inbound/outbound message in the bounded per-scope ring buffer
+/// and schedules a debounced atomic persistence flush.
 pub(crate) fn record_message(
     scope: &str,
     msg_id: Option<&str>,
@@ -525,34 +781,36 @@ pub(crate) fn record_message(
     let stripped_mention = strip_leading_qq_mention(text, false).trim();
     let sanitized = sanitize_qq_face_tags(stripped_mention);
     let clipped_text = truncate_chars(sanitized.as_ref(), MAX_CACHED_TEXT_CHARS).into_owned();
-    let sender = sender_label.into();
+    let sender = sender_label.into().trim().to_string();
 
-    let mut store = match context_store_lock().write() {
-        Ok(g) => g,
-        Err(poisoned) => poisoned.into_inner(),
-    };
+    {
+        let mut store = match context_store_lock().write() {
+            Ok(g) => g,
+            Err(poisoned) => poisoned.into_inner(),
+        };
 
-    if !store.scopes.contains_key(scope_trimmed) {
-        while store.scope_order.len() >= MAX_CACHED_SCOPES {
-            if let Some(evicted) = store.scope_order.pop_front() {
-                store.scopes.remove(&evicted);
+        if !store.scopes.contains_key(scope_trimmed) {
+            while store.scope_order.len() >= MAX_CACHED_SCOPES {
+                if let Some(evicted) = store.scope_order.pop_front() {
+                    store.scopes.remove(&evicted);
+                }
             }
+            store.scope_order.push_back(scope_trimmed.to_string());
+            store
+                .scopes
+                .insert(scope_trimmed.to_string(), VecDeque::new());
         }
-        store.scope_order.push_back(scope_trimmed.to_string());
-        store
-            .scopes
-            .insert(scope_trimmed.to_string(), VecDeque::new());
-    }
 
-    let Some(ring) = store.scopes.get_mut(scope_trimmed) else {
-        return;
-    };
+        let Some(ring) = store.scopes.get_mut(scope_trimmed) else {
+            return;
+        };
 
-    // Merge in-place if passive GROUP_MESSAGE_CREATE or an earlier phase already recorded this ID/ref_idx.
-    for existing in ring.iter_mut().rev() {
-        let same_id = norm_id.is_some() && existing.msg_id == norm_id;
-        let same_ref = norm_ref.is_some() && existing.ref_idx == norm_ref;
-        if same_id || same_ref {
+        // Merge in-place if passive GROUP_MESSAGE_CREATE or an earlier phase already recorded this ID/ref_idx.
+        if let Some(existing) = ring.iter_mut().rev().find(|existing| {
+            let same_id = norm_id.is_some() && existing.msg_id == norm_id;
+            let same_ref = norm_ref.is_some() && existing.ref_idx == norm_ref;
+            same_id || same_ref
+        }) {
             if existing.msg_id.is_none() {
                 existing.msg_id = norm_id;
             }
@@ -562,7 +820,7 @@ pub(crate) fn record_message(
             if !clipped_text.is_empty() {
                 existing.text = clipped_text;
             }
-            if !sender.is_empty() {
+            if is_meaningful_sender_label(&sender) {
                 existing.sender_label = sender;
             }
             for p in local_files {
@@ -573,21 +831,70 @@ pub(crate) fn record_message(
             if existing.remote_attachments.is_empty() && !remote_attachments.is_empty() {
                 existing.remote_attachments = remote_attachments;
             }
-            return;
+        } else {
+            while ring.len() >= MAX_MESSAGES_PER_SCOPE {
+                ring.pop_front();
+            }
+            ring.push_back(CachedQqMessage {
+                msg_id: norm_id,
+                ref_idx: norm_ref,
+                sender_label: sender,
+                text: clipped_text,
+                local_files,
+                remote_attachments,
+            });
         }
     }
 
-    while ring.len() >= MAX_MESSAGES_PER_SCOPE {
-        ring.pop_front();
+    schedule_context_cache_persist();
+}
+
+/// Attaches freshly downloaded local file paths to an existing cached message matched by
+/// `msg_id` or `ref_idx`, so inbound messages can be recorded immediately upon receipt and
+/// enriched once media downloads complete.
+pub(crate) fn attach_local_files_to_cached_message(
+    scope: &str,
+    msg_id: Option<&str>,
+    ref_idx: Option<&str>,
+    local_files: Vec<PathBuf>,
+) {
+    let scope_trimmed = scope.trim();
+    if local_files.is_empty() || scope_trimmed.is_empty() {
+        return;
     }
-    ring.push_back(CachedQqMessage {
-        msg_id: norm_id,
-        ref_idx: norm_ref,
-        sender_label: sender,
-        text: clipped_text,
-        local_files,
-        remote_attachments,
-    });
+    let norm_id = normalize_opt_id(msg_id);
+    let norm_ref = normalize_opt_id(ref_idx);
+    if norm_id.is_none() && norm_ref.is_none() {
+        return;
+    }
+
+    let mut updated = false;
+    {
+        let mut store = match context_store_lock().write() {
+            Ok(g) => g,
+            Err(poisoned) => poisoned.into_inner(),
+        };
+        let Some(ring) = store.scopes.get_mut(scope_trimmed) else {
+            return;
+        };
+        for entry in ring.iter_mut().rev() {
+            let same_id = norm_id.is_some() && entry.msg_id == norm_id;
+            let same_ref = norm_ref.is_some() && entry.ref_idx == norm_ref;
+            if same_id || same_ref {
+                for p in local_files {
+                    if !entry.local_files.contains(&p) {
+                        entry.local_files.push(p);
+                        updated = true;
+                    }
+                }
+                break;
+            }
+        }
+    }
+
+    if updated {
+        schedule_context_cache_persist();
+    }
 }
 
 /// Attaches freshly downloaded local file paths to an existing cached message so repeat quotes
@@ -596,22 +903,29 @@ pub(crate) fn attach_downloaded_files_to_cached(scope: &str, lookup_key: &str, p
     if paths.is_empty() || scope.trim().is_empty() || lookup_key.trim().is_empty() {
         return;
     }
-    let mut store = match context_store_lock().write() {
-        Ok(g) => g,
-        Err(poisoned) => poisoned.into_inner(),
-    };
-    let Some(ring) = store.scopes.get_mut(scope.trim()) else {
-        return;
-    };
-    for entry in ring.iter_mut().rev() {
-        if ids_match(entry, lookup_key) {
-            for p in paths {
-                if !entry.local_files.contains(p) {
-                    entry.local_files.push(p.clone());
+    let mut updated = false;
+    {
+        let mut store = match context_store_lock().write() {
+            Ok(g) => g,
+            Err(poisoned) => poisoned.into_inner(),
+        };
+        let Some(ring) = store.scopes.get_mut(scope.trim()) else {
+            return;
+        };
+        for entry in ring.iter_mut().rev() {
+            if ids_match(entry, lookup_key) {
+                for p in paths {
+                    if !entry.local_files.contains(p) {
+                        entry.local_files.push(p.clone());
+                        updated = true;
+                    }
                 }
+                break;
             }
-            break;
         }
+    }
+    if updated {
+        schedule_context_cache_persist();
     }
 }
 
@@ -758,6 +1072,138 @@ fn collect_quoted_elements_recursive(
     }
 }
 
+fn find_cached_from_elements(
+    scope: &str,
+    cur_idx: Option<&str>,
+    elements: &[MsgElement],
+) -> Option<(String, CachedQqMessage)> {
+    for el in elements {
+        if let Some(eid) = el
+            .msg_idx
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            && cur_idx != Some(eid)
+            && let Some(hit) = lookup_cached_message(scope, eid)
+        {
+            return Some((eid.to_string(), hit));
+        }
+        if !el.msg_elements.is_empty()
+            && let Some(found) = find_cached_from_elements(scope, cur_idx, &el.msg_elements)
+        {
+            return Some(found);
+        }
+    }
+    None
+}
+
+fn looks_like_mentioned_file_path(token: &str) -> bool {
+    if token.len() < 4 || token.len() > 200 || token.ends_with('/') {
+        return false;
+    }
+    let lower = token.to_ascii_lowercase();
+    if lower.starts_with("http://")
+        || lower.starts_with("https://")
+        || lower.starts_with("mailto:")
+        || !token.contains('/')
+    {
+        return false;
+    }
+    if token.chars().any(char::is_control) {
+        return false;
+    }
+    if token.starts_with('/')
+        || token.starts_with("~/")
+        || token.starts_with("./")
+        || token.starts_with("../")
+        || token.starts_with("scratch/")
+    {
+        return token.len() >= 5;
+    }
+    // Relative path with an extension like `src/qq/context.rs` or `reports/summary.md`.
+    let Some(file_part) = token.rsplit('/').next() else {
+        return false;
+    };
+    let Some((stem, ext)) = file_part.rsplit_once('.') else {
+        return false;
+    };
+    !stem.is_empty()
+        && (1..=8).contains(&ext.len())
+        && ext.bytes().all(|b| b.is_ascii_alphanumeric())
+}
+
+fn extract_mentioned_file_paths(text: &str) -> Vec<String> {
+    let mut paths = Vec::new();
+    for raw in text.split_whitespace() {
+        let token = raw.trim_matches(|c: char| {
+            matches!(
+                c,
+                '`' | '\''
+                    | '"'
+                    | '('
+                    | ')'
+                    | '['
+                    | ']'
+                    | '{'
+                    | '}'
+                    | '（'
+                    | '）'
+                    | '【'
+                    | '】'
+                    | '《'
+                    | '》'
+                    | ','
+                    | ';'
+                    | ':'
+                    | '，'
+                    | '。'
+                    | '；'
+                    | '：'
+                    | '!'
+                    | '?'
+                    | '！'
+                    | '？'
+            )
+        });
+        if looks_like_mentioned_file_path(token) && !paths.iter().any(|p| p == token) {
+            paths.push(token.to_string());
+            if paths.len() >= 4 {
+                break;
+            }
+        }
+    }
+    paths
+}
+
+/// Truncates a self-quoted bot reply to `max_chars` while preserving any local file paths
+/// mentioned later in the omitted tail so follow-up references to `scratch/...` files still work.
+fn truncate_self_quote_preserving_paths(text: &str, max_chars: usize) -> Cow<'_, str> {
+    let truncated = truncate_chars(text, max_chars);
+    if matches!(truncated, Cow::Borrowed(_)) {
+        return truncated;
+    }
+    let prefix = truncated.as_ref();
+    let omitted_paths: Vec<String> = extract_mentioned_file_paths(text)
+        .into_iter()
+        .filter(|p| !prefix.contains(p.as_str()))
+        .collect();
+    if omitted_paths.is_empty() {
+        return truncated;
+    }
+    let mut out = truncated.into_owned();
+    let _ = write!(out, "\n[文中提及路径: {}]", omitted_paths.join(", "));
+    Cow::Owned(out)
+}
+
+/// Extracts the path from a `[Quoted File: <path>]` or `[Quoted Image File: <path>]` line.
+fn parse_quoted_file_line_path(line: &str) -> Option<&str> {
+    let trimmed = line.trim();
+    let inner = trimmed.strip_prefix("[Quoted ")?.strip_suffix(']')?;
+    let (_, path) = inner.split_once("File: ")?;
+    let path = path.trim();
+    (!path.is_empty()).then_some(path)
+}
+
 /// Resolves quote metadata from both inline `msg_elements` and the local `QqContextStore`.
 #[must_use]
 pub(crate) fn extract_quote_context(
@@ -805,17 +1251,27 @@ pub(crate) fn extract_quote_context(
                 }
                 hit
             })
+        })
+        .or_else(|| {
+            find_cached_from_elements(scope, cur_idx, elements).map(|(k, hit)| {
+                matched_cache_key = Some(k);
+                hit
+            })
         });
 
     if let Some(hit) = cached {
-        if !hit.sender_label.is_empty() {
-            sender_label = Some(hit.sender_label);
+        if is_meaningful_sender_label(&hit.sender_label) {
+            sender_label = Some(hit.sender_label.trim().to_string());
         }
         let cleaned_hit = strip_leading_qq_mention(&hit.text, true).trim();
         if !cleaned_hit.is_empty() {
             text_parts.push(cleaned_hit.to_string());
         }
-        local_files = hit.local_files;
+        for p in hit.local_files {
+            if !local_files.contains(&p) {
+                local_files.push(p);
+            }
+        }
         remote_attachments = hit.remote_attachments;
     }
 
@@ -833,12 +1289,12 @@ pub(crate) fn extract_quote_context(
         );
     }
 
-    let text_cap = if sender_label.as_deref() == Some(SELF_ASSISTANT_SENDER) {
-        MAX_SELF_QUOTE_TEXT_CHARS
+    let joined_text = text_parts.join("\n");
+    let combined_text = if sender_label.as_deref() == Some(SELF_ASSISTANT_SENDER) {
+        truncate_self_quote_preserving_paths(&joined_text, MAX_SELF_QUOTE_TEXT_CHARS).into_owned()
     } else {
-        MAX_CACHED_TEXT_CHARS
+        truncate_chars(&joined_text, MAX_CACHED_TEXT_CHARS).into_owned()
     };
-    let combined_text = truncate_chars(&text_parts.join("\n"), text_cap).into_owned();
 
     ExtractedQuote {
         sender_label,
@@ -850,8 +1306,8 @@ pub(crate) fn extract_quote_context(
     }
 }
 
-/// Formats the resolved quote block (or an explicit download-failure / uncached-quote guard note)
-/// for prepending to the `agy` prompt.
+/// Formats the resolved quote block (or an explicit download-failure / cap-truncation / uncached-quote
+/// guard note) for prepending to the `agy` prompt, deduplicating identical `[Quoted File: ...]` paths.
 #[must_use]
 pub(crate) fn format_quote_prompt_block(
     quote: &ExtractedQuote,
@@ -866,28 +1322,76 @@ pub(crate) fn format_quote_prompt_block(
 
     if has_resolved_text || has_resolved_files || has_download_failures {
         let mut out = String::with_capacity(256);
-        let who = quote.sender_label.as_deref().unwrap_or("历史消息");
+        let who = quote
+            .sender_label
+            .as_deref()
+            .filter(|s| is_meaningful_sender_label(s))
+            .unwrap_or(FALLBACK_HISTORY_SENDER);
         let _ = writeln!(out, "[引用消息上下文 — 原发送者: {who}]");
         if has_resolved_text {
-            let display_text = if quote.sender_label.as_deref() == Some(SELF_ASSISTANT_SENDER) {
-                truncate_chars(trimmed_text, MAX_SELF_QUOTE_TEXT_CHARS)
+            let display_text = if quote.sender_label.as_deref() == Some(SELF_ASSISTANT_SENDER)
+                && !trimmed_text.contains("[文中提及路径:")
+            {
+                truncate_self_quote_preserving_paths(trimmed_text, MAX_SELF_QUOTE_TEXT_CHARS)
             } else {
                 Cow::Borrowed(trimmed_text)
             };
             let _ = writeln!(out, "被引用内容: {display_text}");
         }
+
+        // Collect paths already emitted by `downloaded_quote_note` (which carries richer
+        // `[Quoted Image File: ...]` labels) so identical paths are never duplicated.
+        let downloaded_paths: Vec<&str> = downloaded_quote_note
+            .lines()
+            .filter_map(parse_quoted_file_line_path)
+            .collect();
+        let mut seen_paths: Vec<String> = Vec::new();
         for path in existing_local_files {
+            let p_str = path.display().to_string();
+            if downloaded_paths.iter().any(|dp| *dp == p_str)
+                || seen_paths.iter().any(|seen| seen == &p_str)
+            {
+                continue;
+            }
+            seen_paths.push(p_str);
             let _ = writeln!(out, "[Quoted File: {}]", path.display());
         }
         if !downloaded_quote_note.is_empty() {
-            out.push_str(downloaded_quote_note);
+            for line in downloaded_quote_note.lines() {
+                if let Some(p_str) = parse_quoted_file_line_path(line) {
+                    if seen_paths.iter().any(|seen| seen == p_str) {
+                        continue;
+                    }
+                    seen_paths.push(p_str.to_string());
+                }
+                out.push_str(line);
+                out.push('\n');
+            }
         }
         if has_download_failures {
-            let _ = writeln!(
-                out,
-                "[系统提示: 被引用消息的附件（{}）因网络超时/下载失败未能获取（并非 QQ 权限限制），请如实告知用户可稍后重试或重发]",
-                quote_download_failures.join("、")
-            );
+            let mut cap_truncations: Vec<&str> = Vec::new();
+            let mut real_failures: Vec<&str> = Vec::new();
+            for item in quote_download_failures {
+                if item.contains("超出单条上限") {
+                    cap_truncations.push(item.as_str());
+                } else {
+                    real_failures.push(item.as_str());
+                }
+            }
+            if !real_failures.is_empty() {
+                let _ = writeln!(
+                    out,
+                    "[系统提示: 被引用消息的附件（{}）因网络超时/下载失败未能获取（并非 QQ 权限限制），请如实告知用户可稍后重试或重发]",
+                    real_failures.join("、")
+                );
+            }
+            if !cap_truncations.is_empty() {
+                let _ = writeln!(
+                    out,
+                    "[系统提示: 被引用消息附件数量较多，已按单条上限截断（{}），仅加载前 8 个附件；如需查看其余附件请单独发送]",
+                    cap_truncations.join("、")
+                );
+            }
         }
         out.push('\n');
         return out;
@@ -1204,5 +1708,179 @@ mod tests {
             &elements,
         );
         assert_eq!(extracted.text, "帮我总结这篇论文");
+
+        // Non-quoted `@BotName /cmd` with ASCII space MUST strip `@BotName ` before `/` commands.
+        assert_eq!(
+            strip_leading_qq_mention("@伊芙-测试中 /status", false),
+            "/status"
+        );
+        assert_eq!(
+            strip_leading_qq_mention("@伊芙-测试中 /voice 你好", false),
+            "/voice 你好"
+        );
+        assert_eq!(
+            extract_effective_content("@伊芙-测试中 /cleanup", None, &[]),
+            "/cleanup"
+        );
+    }
+
+    #[test]
+    fn context_cache_persists_last_50_messages_per_scope_and_attaches_local_files() {
+        let dir = std::env::temp_dir().join(format!(
+            "agygram_qq_ctx_persist_test_{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let cache_file = dir.join("qq_context_cache.json");
+
+        let mut store = ScopeRingStore::default();
+        store.scope_order.push_back("grp:PERSIST_1".to_string());
+        let mut ring = VecDeque::new();
+        for i in 0..65usize {
+            ring.push_back(CachedQqMessage {
+                msg_id: Some(format!("m_{i}")),
+                ref_idx: Some(format!("REF_{i}")),
+                sender_label: if i % 2 == 0 {
+                    "阿杰(#BAD8)".to_string()
+                } else {
+                    "AI 助手".to_string()
+                },
+                text: format!("message {i}"),
+                local_files: if i == 64 {
+                    vec![PathBuf::from("/tmp/latest.png")]
+                } else {
+                    Vec::new()
+                },
+                remote_attachments: Vec::new(),
+            });
+        }
+        store.scopes.insert("grp:PERSIST_1".to_string(), ring);
+
+        let persisted = store.to_persisted();
+        assert_eq!(
+            persisted.scopes["grp:PERSIST_1"].len(),
+            MAX_PERSISTED_MESSAGES_PER_SCOPE
+        );
+        persist_context_cache_snapshot_unlocked(&persisted, &cache_file);
+        assert!(cache_file.exists());
+
+        let reloaded = load_context_cache_from_disk(&cache_file);
+        let reloaded_ring = reloaded
+            .scopes
+            .get("grp:PERSIST_1")
+            .expect("reloaded scope must exist");
+        assert_eq!(reloaded_ring.len(), MAX_PERSISTED_MESSAGES_PER_SCOPE);
+        // Oldest 15 (0..15) trimmed; keeps 15..65 with speaker labels and local_files intact.
+        assert_eq!(
+            reloaded_ring.front().unwrap().msg_id.as_deref(),
+            Some("m_15")
+        );
+        let last = reloaded_ring.back().unwrap();
+        assert_eq!(last.msg_id.as_deref(), Some("m_64"));
+        assert_eq!(last.ref_idx.as_deref(), Some("REF_64"));
+        assert_eq!(last.sender_label, "阿杰(#BAD8)");
+        assert_eq!(last.local_files, vec![PathBuf::from("/tmp/latest.png")]);
+
+        // Test two-phase record_message + attach_local_files_to_cached_message.
+        let scope = "grp:TWO_PHASE_ATTACH";
+        record_message(
+            scope,
+            Some("m_two_1"),
+            Some("REF_two_1"),
+            "#BAD8",
+            "发张图看看",
+            Vec::new(),
+            Vec::new(),
+        );
+        attach_local_files_to_cached_message(
+            scope,
+            Some("m_two_1"),
+            Some("REF_two_1"),
+            vec![
+                PathBuf::from("/tmp/pic_a.jpg"),
+                PathBuf::from("/tmp/pic_a.jpg"),
+            ],
+        );
+        let hit = lookup_cached_message(scope, "REF_two_1").expect("cached msg must exist");
+        assert_eq!(hit.sender_label, "#BAD8");
+        assert_eq!(hit.local_files, vec![PathBuf::from("/tmp/pic_a.jpg")]);
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn quote_block_deduplicates_paths_fixes_cap_warning_and_preserves_self_quote_paths() {
+        // 1. Deduplicate identical paths across existing_local_files and downloaded_quote_note,
+        //    and distinguish >8-attachment cap truncation from network timeouts.
+        let quote = ExtractedQuote {
+            sender_label: Some("#BAD8".to_string()),
+            text: "发了 20 张图".to_string(),
+            local_files: vec![PathBuf::from("/tmp/a.png"), PathBuf::from("/tmp/b.pdf")],
+            remote_attachments: Vec::new(),
+            cache_key: Some("REF_DUP".to_string()),
+            had_quote_indicator: true,
+        };
+        let downloaded_note = "[Quoted Image File: /tmp/a.png]\n[Quoted Image File: /tmp/a.png]\n";
+        let failures = vec!["另有 12 个附件超出单条上限 (8)".to_string()];
+        let block = format_quote_prompt_block(
+            &quote,
+            &[
+                PathBuf::from("/tmp/a.png"),
+                PathBuf::from("/tmp/b.pdf"),
+                PathBuf::from("/tmp/b.pdf"),
+            ],
+            downloaded_note,
+            &failures,
+        );
+        assert_eq!(
+            block.matches("/tmp/a.png").count(),
+            1,
+            "duplicate /tmp/a.png must be deduplicated: {block}"
+        );
+        assert_eq!(
+            block.matches("/tmp/b.pdf").count(),
+            1,
+            "duplicate /tmp/b.pdf must be deduplicated: {block}"
+        );
+        assert!(block.contains("[Quoted Image File: /tmp/a.png]"));
+        assert!(block.contains("已按单条上限截断"));
+        assert!(block.contains("仅加载前 8 个附件"));
+        assert!(
+            !block.contains("因网络超时/下载失败"),
+            "cap truncation must NOT blame network timeout: {block}"
+        );
+
+        // 2. Self-quote truncation preserves local file paths mentioned past char 200.
+        let scope = "grp:SELF_QUOTE_PATH_PRESERVE";
+        let long_ai = format!(
+            "{}\n详细分析已保存至 `scratch/reply-long99.md` 与 `/tmp/output_chart.png`。",
+            "很长的分析报告内容。".repeat(30)
+        );
+        record_message(
+            scope,
+            Some("ROBOT1.0_ai_paths"),
+            Some("REFIDX_ai_paths=="),
+            "AI 助手",
+            &long_ai,
+            Vec::new(),
+            Vec::new(),
+        );
+        let scene = MessageScene {
+            source: Some("default".into()),
+            ext: vec!["ref_msg_idx=REFIDX_ai_paths==".into()],
+        };
+        let extracted = extract_quote_context(
+            scope,
+            true,
+            "把刚才那个文件发我",
+            Some(QQ_QUOTE_MESSAGE_TYPE),
+            Some(&scene),
+            None,
+            &[],
+        );
+        assert!(extracted.text.contains("scratch/reply-long99.md"));
+        assert!(extracted.text.contains("/tmp/output_chart.png"));
+        assert!(extracted.text.contains("[文中提及路径:"));
     }
 }

@@ -29,18 +29,15 @@ pub const SUPPORTED_MODELS: &[(&str, &str)] = &[
     ("gemini-4-carbon-high", "Gemini 4 Carbon (High)"),
     ("gemini-4-carbon-medium", "Gemini 4 Carbon (Medium)"),
     ("gemini-4-carbon-low", "Gemini 4 Carbon (Low)"),
-    ("gemini-4-argon-high", "Gemini 4 Argon (High)"),
-    ("gemini-4-argon-medium", "Gemini 4 Argon (Medium)"),
-    ("gemini-4-argon-low", "Gemini 4 Argon (Low)"),
-    ("gemini-3.8-flash-high", "Gemini 3.8 Flash (High)"),
-    ("gemini-3.8-flash-medium", "Gemini 3.8 Flash (Medium)"),
-    ("gemini-3.8-flash-low", "Gemini 3.8 Flash (Low)"),
     ("gemini-pro-orchestrator-neon", "Orchestrator (Neon)"),
     ("gemini-pro-orchestrator", "Orchestrator (Carbon)"),
     ("gemini-pro-orchestrator-argon", "Orchestrator (Argon)"),
-    ("claude-opus-4-6-thinking", "Claude Opus 4.6 (Thinking)"),
-    ("claude-sonnet-4-6", "Claude Sonnet 4.6 (Thinking)"),
-    ("gpt-oss-120b-medium", "GPT-OSS 120B (Medium)"),
+    ("claude-opus-5-5-high", "Claude Opus 5.5 (High)"),
+    ("claude-opus-5-5-medium", "Claude Opus 5.5 (Medium)"),
+    ("claude-opus-5-5-low", "Claude Opus 5.5 (Low)"),
+    ("claude-sonnet-5-5-high", "Claude Sonnet 5.5 (High)"),
+    ("claude-sonnet-5-5-medium", "Claude Sonnet 5.5 (Medium)"),
+    ("claude-sonnet-5-5-low", "Claude Sonnet 5.5 (Low)"),
 ];
 
 /// Human-readable description of the CLI's default model when `session.model` is empty.
@@ -66,6 +63,8 @@ pub struct ParseOptionError {
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
 pub enum Effort {
+    /// Disable reasoning / non-thinking fast path.
+    None,
     /// Minimal reasoning latency.
     Low,
     /// Balanced reasoning depth.
@@ -85,6 +84,7 @@ impl Effort {
     #[must_use]
     pub const fn as_str(self) -> &'static str {
         match self {
+            Self::None => "none",
             Self::Low => "low",
             Self::Medium => "medium",
             Self::High => "high",
@@ -98,6 +98,7 @@ impl Effort {
     #[must_use]
     pub fn parse_canonical(s: &str) -> Option<Self> {
         match s {
+            "none" => Some(Self::None),
             "low" => Some(Self::Low),
             "medium" => Some(Self::Medium),
             "high" => Some(Self::High),
@@ -126,7 +127,12 @@ impl FromStr for Effort {
 
     fn from_str(s: &str) -> Result<Self, Self::Err> {
         let trimmed = s.trim();
-        if trimmed.eq_ignore_ascii_case("low") {
+        if trimmed.eq_ignore_ascii_case("none")
+            || trimmed.eq_ignore_ascii_case("off")
+            || trimmed == "0"
+        {
+            Ok(Self::None)
+        } else if trimmed.eq_ignore_ascii_case("low") {
             Ok(Self::Low)
         } else if trimmed.eq_ignore_ascii_case("medium") {
             Ok(Self::Medium)
@@ -353,7 +359,9 @@ fn infer_quota_pool(id: &str, label: &str) -> QuotaPool {
 }
 
 fn strip_effort_suffix_from_id(id: &str) -> &str {
-    for suffix in ["-xhigh", "-high", "-medium", "-med", "-low", "-max"] {
+    for suffix in [
+        "-xhigh", "-high", "-medium", "-med", "-low", "-max", "-none",
+    ] {
         if let Some(stem) = id.strip_suffix(suffix)
             && !stem.is_empty()
         {
@@ -372,6 +380,7 @@ fn extract_variant_label(id: &str, label: &str) -> String {
             return id.to_string();
         }
         return match eff {
+            Effort::None => "None".to_string(),
             Effort::Low => "Low".to_string(),
             Effort::Medium => "Medium".to_string(),
             Effort::High => "High".to_string(),
@@ -511,13 +520,22 @@ fn variant_sort_rank(entry: &ModelEntry) -> (u8, &str) {
         return (2, entry.id.as_str());
     }
     if entry.id.starts_with("claude-") {
-        let base = if entry.id.contains("5-5") || entry.id.contains("5.5") {
+        let gen_base = if entry.id.contains("5-5") || entry.id.contains("5.5") {
             0
         } else {
-            2
+            20
         };
-        let tier = if entry.id.contains("opus") { 0 } else { 1 };
-        return (base + tier, entry.id.as_str());
+        let tier_base = if entry.id.contains("opus") { 0 } else { 10 };
+        let eff_rank = match effort_from_model_suffix(&entry.id) {
+            Some(Effort::Max) => 0,
+            Some(Effort::XHigh) => 1,
+            Some(Effort::High) => 2,
+            Some(Effort::Medium) => 3,
+            Some(Effort::Low) => 4,
+            Some(Effort::None) => 5,
+            None => 6,
+        };
+        return (gen_base + tier_base + eff_rank, entry.id.as_str());
     }
     if let Some(eff) = effort_from_model_suffix(&entry.id) {
         let r = match eff {
@@ -526,6 +544,7 @@ fn variant_sort_rank(entry: &ModelEntry) -> (u8, &str) {
             Effort::High => 2,
             Effort::Medium => 3,
             Effort::Low => 4,
+            Effort::None => 5,
         };
         return (r, entry.id.as_str());
     }
@@ -1009,8 +1028,8 @@ pub fn resolve_model_input(input: &str) -> Option<String> {
         .map(|e| e.id.clone())
 }
 
-/// Returns `true` if `model` is empty (system default), in [`SUPPORTED_MODELS`], an upcoming
-/// Claude 5.5 canonical ID, or in the live runtime registry.
+/// Returns `true` if `model` is empty (system default), in [`SUPPORTED_MODELS`], a legacy
+/// compatible canonical ID, or in the live runtime registry.
 #[inline]
 #[must_use]
 pub fn is_valid_model(model: &str) -> bool {
@@ -1018,12 +1037,15 @@ pub fn is_valid_model(model: &str) -> bool {
         || SUPPORTED_MODELS.iter().any(|(id, _)| *id == model)
         || matches!(
             model,
-            "claude-opus-5-5-high"
-                | "claude-opus-5-5-medium"
-                | "claude-opus-5-5-low"
-                | "claude-sonnet-5-5-high"
-                | "claude-sonnet-5-5-medium"
-                | "claude-sonnet-5-5-low"
+            "gemini-4-argon-high"
+                | "gemini-4-argon-medium"
+                | "gemini-4-argon-low"
+                | "gemini-3.8-flash-high"
+                | "gemini-3.8-flash-medium"
+                | "gemini-3.8-flash-low"
+                | "claude-opus-4-6-thinking"
+                | "claude-sonnet-4-6"
+                | "gpt-oss-120b-medium"
         )
     {
         return true;
@@ -1216,6 +1238,8 @@ pub fn effort_from_model_suffix(model: &str) -> Option<Effort> {
         Some(Effort::Medium)
     } else if model.ends_with("-low") {
         Some(Effort::Low)
+    } else if model.ends_with("-none") {
+        Some(Effort::None)
     } else {
         None
     }
@@ -1336,6 +1360,7 @@ mod tests {
     #[test]
     fn effort_roundtrip_and_canonical_check() {
         for e in [
+            Effort::None,
             Effort::Low,
             Effort::Medium,
             Effort::High,
@@ -1347,6 +1372,9 @@ mod tests {
             assert_eq!(e.to_string(), e.as_str());
         }
         assert_eq!(Effort::from_str("  XHigh ").unwrap(), Effort::XHigh);
+        assert_eq!(Effort::from_str("none").unwrap(), Effort::None);
+        assert_eq!(Effort::from_str("OFF").unwrap(), Effort::None);
+        assert_eq!(Effort::from_str("0").unwrap(), Effort::None);
         assert!(Effort::from_str("ultra").is_err());
         assert!(!is_supported_effort("off"));
         assert!(!is_supported_effort(""));
@@ -1379,9 +1407,31 @@ mod tests {
 
     #[test]
     fn normalize_model_aliases_and_suffix_effort() {
-        // Without live 5.5 entries in catalog, generic opus/sonnet fall back to 4.6.
-        assert_eq!(normalize_model_name("opus"), "claude-opus-4-6-thinking");
-        assert_eq!(normalize_model_name("sonnet"), "claude-sonnet-4-6");
+        // Seeded catalog includes live Claude 5.5 models, so generic opus/sonnet resolve to 5.5.
+        assert_eq!(normalize_model_name("opus"), "claude-opus-5-5-high");
+        assert_eq!(normalize_model_name("sonnet"), "claude-sonnet-5-5-high");
+
+        // Legacy 4.6-only catalog still falls back to 4.6 for generic shorthands.
+        let mut legacy_catalog = ModelCatalog::seeded();
+        legacy_catalog.merge_live(vec![
+            (
+                "claude-opus-4-6-thinking".to_string(),
+                "Claude Opus 4.6 (Thinking)".to_string(),
+            ),
+            (
+                "claude-sonnet-4-6".to_string(),
+                "Claude Sonnet 4.6 (Thinking)".to_string(),
+            ),
+        ]);
+        assert_eq!(
+            normalize_model_name_in("opus", &legacy_catalog),
+            "claude-opus-4-6-thinking"
+        );
+        assert_eq!(
+            normalize_model_name_in("sonnet", &legacy_catalog),
+            "claude-sonnet-4-6"
+        );
+
         // Explicit Claude 5.5 IDs & aliases must pass through intact (never rewritten to 4.6).
         assert_eq!(
             normalize_model_name("claude-opus-5-5-high"),
@@ -1412,6 +1462,10 @@ mod tests {
         let mut live_catalog = ModelCatalog::seeded();
         live_catalog.merge_live(vec![
             (
+                "claude-opus-5-5-low".to_string(),
+                "Claude Opus 5.5 (Low)".to_string(),
+            ),
+            (
                 "claude-opus-5-5-high".to_string(),
                 "Claude Opus 5.5 (High)".to_string(),
             ),
@@ -1420,14 +1474,31 @@ mod tests {
                 "Claude Opus 5.5 (Medium)".to_string(),
             ),
             (
-                "claude-sonnet-5-5-high".to_string(),
-                "Claude Sonnet 5.5 (High)".to_string(),
+                "claude-sonnet-5-5-low".to_string(),
+                "Claude Sonnet 5.5 (Low)".to_string(),
             ),
             (
                 "claude-sonnet-5-5-medium".to_string(),
                 "Claude Sonnet 5.5 (Medium)".to_string(),
             ),
+            (
+                "claude-sonnet-5-5-high".to_string(),
+                "Claude Sonnet 5.5 (High)".to_string(),
+            ),
         ]);
+        // Verify variant_sort_rank sorts Claude 5.5 Opus & Sonnet strictly High > Medium > Low.
+        let sorted_ids: Vec<&str> = live_catalog.entries.iter().map(|e| e.id.as_str()).collect();
+        assert_eq!(
+            sorted_ids,
+            vec![
+                "claude-opus-5-5-high",
+                "claude-opus-5-5-medium",
+                "claude-opus-5-5-low",
+                "claude-sonnet-5-5-high",
+                "claude-sonnet-5-5-medium",
+                "claude-sonnet-5-5-low",
+            ]
+        );
         assert_eq!(
             normalize_model_name_in("opus", &live_catalog),
             "claude-opus-5-5-high"
@@ -1516,6 +1587,7 @@ mod tests {
         assert_eq!(effective_cli_effort("", "max"), Some("xhigh"));
         assert_eq!(effective_cli_effort("", "high"), Some("high"));
         assert_eq!(effective_cli_effort("", "low"), Some("low"));
+        assert_eq!(effective_cli_effort("", "none"), Some("none"));
         assert_eq!(
             sibling_model_for_effort("gemini-4-neon-high", Effort::XHigh).as_deref(),
             Some("gemini-4-neon-xhigh")
@@ -1643,7 +1715,7 @@ mod tests {
         let claude = catalog
             .entries
             .iter()
-            .find(|e| e.id == "claude-sonnet-4-6")
+            .find(|e| e.id == "claude-sonnet-5-5-high")
             .unwrap();
         assert_eq!(claude.icon, "👑");
     }

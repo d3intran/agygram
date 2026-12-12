@@ -6,7 +6,7 @@ use super::context;
 use super::formatter::{QqFormatter, render_qq_plain_text, split_qq_plain_chunks};
 use super::media::{
     count_planned_artifact_slots, deliver_prepared_qq_artifacts_with_slots,
-    prepare_qq_artifact_uploads, sanitize_message_id, send_qq_voice, strip_emotion_tags,
+    prepare_qq_artifact_uploads_with_limit, sanitize_message_id, send_qq_voice, strip_emotion_tags,
 };
 use super::types::QqMediaFileType;
 use super::{OwnedQqTarget, QqTurnCancelGuard};
@@ -17,13 +17,14 @@ use crate::config::Config;
 use crate::executor::StreamEvent;
 use crate::session::SessionManager;
 use anyhow::Result;
+use rustc_hash::FxHashMap;
 use std::borrow::Cow;
 use std::fmt::Write as _;
 use std::path::{Path, PathBuf};
-use std::sync::Arc;
-use std::sync::atomic::{AtomicU8, Ordering};
+use std::sync::atomic::{AtomicU8, AtomicU64, Ordering};
+use std::sync::{Arc, Mutex as StdMutex, OnceLock};
 use std::time::Duration;
-use tokio::sync::mpsc;
+use tokio::sync::{Notify, mpsc};
 use tokio_util::sync::CancellationToken;
 use tracing::{debug, error, info, warn};
 
@@ -44,9 +45,103 @@ const OVERFLOW_ARCHIVE_NOTE_RESERVE_CHARS: usize = 64;
 /// Delay before sending `"我想想..."` / queue placeholders so fast replies and errors never waste
 /// 1 of the 5 passive reply slots or race with the real reply.
 const PLACEHOLDER_DELAY: Duration = Duration::from_millis(1200);
+/// Maximum time to wait for an in-flight placeholder HTTP POST before sending chunk 1 so
+/// `"我想想..."` cannot land out of order after the real reply.
+const PLACEHOLDER_IN_FLIGHT_WAIT: Duration = Duration::from_millis(600);
+/// Join timeout while waiting for an in-flight placeholder POST to return its `msg_id` for recall.
+const PLACEHOLDER_RECALL_TIMEOUT: Duration = Duration::from_secs(10);
 const PLACEHOLDER_WAITING: u8 = 0;
 const PLACEHOLDER_SENDING: u8 = 1;
 const PLACEHOLDER_CANCELLED: u8 = 2;
+const PLACEHOLDER_DONE: u8 = 3;
+
+#[derive(Clone)]
+struct InFlightPlaceholder {
+    id: u64,
+    state: Arc<AtomicU8>,
+    done: Arc<Notify>,
+}
+
+static IN_FLIGHT_PLACEHOLDER_SEQ: AtomicU64 = AtomicU64::new(1);
+static IN_FLIGHT_PLACEHOLDERS: OnceLock<StdMutex<FxHashMap<String, Vec<InFlightPlaceholder>>>> =
+    OnceLock::new();
+
+fn in_flight_placeholders_map() -> &'static StdMutex<FxHashMap<String, Vec<InFlightPlaceholder>>> {
+    IN_FLIGHT_PLACEHOLDERS.get_or_init(|| StdMutex::new(FxHashMap::default()))
+}
+
+struct InFlightPlaceholderCleanup {
+    msg_id: String,
+    id: u64,
+    state: Arc<AtomicU8>,
+    done: Arc<Notify>,
+}
+
+impl Drop for InFlightPlaceholderCleanup {
+    fn drop(&mut self) {
+        let _ = self.state.compare_exchange(
+            PLACEHOLDER_SENDING,
+            PLACEHOLDER_DONE,
+            Ordering::AcqRel,
+            Ordering::Acquire,
+        );
+        if !self.msg_id.is_empty() {
+            let mut map = match in_flight_placeholders_map().lock() {
+                Ok(g) => g,
+                Err(poisoned) => poisoned.into_inner(),
+            };
+            if let Some(list) = map.get_mut(&self.msg_id) {
+                list.retain(|entry| entry.id != self.id);
+                if list.is_empty() {
+                    map.remove(&self.msg_id);
+                }
+            }
+        }
+        self.done.notify_waiters();
+    }
+}
+
+/// Awaits any actively in-flight placeholder POST for `msg_id` (bounded by ~600ms) before chunk 1
+/// is dispatched so `"我想想..."` cannot arrive *after* the actual reply.
+async fn wait_for_in_flight_placeholder(msg_id: &str) {
+    let key = msg_id.trim();
+    if key.is_empty() {
+        return;
+    }
+    let active: Vec<InFlightPlaceholder> = {
+        let map = match in_flight_placeholders_map().lock() {
+            Ok(g) => g,
+            Err(poisoned) => poisoned.into_inner(),
+        };
+        map.get(key)
+            .map(|entries| {
+                entries
+                    .iter()
+                    .filter(|e| e.state.load(Ordering::Acquire) == PLACEHOLDER_SENDING)
+                    .cloned()
+                    .collect()
+            })
+            .unwrap_or_default()
+    };
+    if active.is_empty() {
+        return;
+    }
+
+    let deadline = tokio::time::Instant::now() + PLACEHOLDER_IN_FLIGHT_WAIT;
+    for entry in active {
+        while entry.state.load(Ordering::Acquire) == PLACEHOLDER_SENDING {
+            let notified = entry.done.notified();
+            tokio::pin!(notified);
+            notified.as_mut().enable();
+            if entry.state.load(Ordering::Acquire) != PLACEHOLDER_SENDING {
+                break;
+            }
+            if tokio::time::timeout_at(deadline, notified).await.is_err() {
+                return;
+            }
+        }
+    }
+}
 
 /// Summary metrics for one delivered QQ reply turn.
 #[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
@@ -439,12 +534,35 @@ impl PlaceholderGuard {
         let owned_target = OwnedQqTarget::from_target(target);
         let cancel = CancellationToken::new();
         let state = Arc::new(AtomicU8::new(PLACEHOLDER_WAITING));
+        let done = Arc::new(Notify::new());
+        let entry_id = IN_FLIGHT_PLACEHOLDER_SEQ.fetch_add(1, Ordering::Relaxed);
+        let msg_id_owned = msg_id.to_string();
+        let key_trimmed = msg_id.trim().to_string();
+        if !key_trimmed.is_empty() {
+            let mut map = match in_flight_placeholders_map().lock() {
+                Ok(g) => g,
+                Err(poisoned) => poisoned.into_inner(),
+            };
+            map.entry(key_trimmed.clone())
+                .or_default()
+                .push(InFlightPlaceholder {
+                    id: entry_id,
+                    state: state.clone(),
+                    done: done.clone(),
+                });
+        }
+
         let client_c = client.clone();
         let target_c = owned_target.clone();
         let cancel_c = cancel.clone();
         let state_c = state.clone();
-        let msg_id_owned = msg_id.to_string();
         let handle = tokio::spawn(async move {
+            let _cleanup = InFlightPlaceholderCleanup {
+                msg_id: key_trimmed,
+                id: entry_id,
+                state: state_c.clone(),
+                done,
+            };
             if !delay.is_zero() {
                 tokio::select! {
                     biased;
@@ -486,8 +604,8 @@ impl PlaceholderGuard {
     }
 
     /// Suppresses the delayed placeholder if its timer has not elapsed yet.
-    /// Returns `1` if sending has already started (consuming 1 passive slot) or `0` if suppressed
-    /// in time (preserving all 5 passive slots for the real reply).
+    /// Returns `1` if sending has already started or completed (consuming 1 passive slot) or `0`
+    /// if suppressed in time (preserving all 5 passive slots for the real reply).
     pub(crate) fn suppress_if_unsent(&self) -> usize {
         let _ = self.state.compare_exchange(
             PLACEHOLDER_WAITING,
@@ -496,7 +614,10 @@ impl PlaceholderGuard {
             Ordering::Acquire,
         );
         self.cancel.cancel();
-        usize::from(self.state.load(Ordering::Acquire) == PLACEHOLDER_SENDING)
+        usize::from(matches!(
+            self.state.load(Ordering::Acquire),
+            PLACEHOLDER_SENDING | PLACEHOLDER_DONE
+        ))
     }
 
     /// Schedules asynchronous placeholder recall without delaying reply completion or releasing the
@@ -517,7 +638,7 @@ impl PlaceholderGuard {
             let client = self.client.clone();
             let target = self.target.clone();
             rt.spawn(async move {
-                let p_id = match tokio::time::timeout(Duration::from_secs(3), handle).await {
+                let p_id = match tokio::time::timeout(PLACEHOLDER_RECALL_TIMEOUT, handle).await {
                     Ok(Ok(id)) => id,
                     _ => None,
                 };
@@ -655,6 +776,8 @@ pub(crate) async fn reply_with_budget(
     let mut chunks_sent = 0usize;
     let total_chunks = plan.chunks.len();
 
+    wait_for_in_flight_placeholder(msg_id).await;
+
     for (idx, chunk) in plan.chunks.into_iter().enumerate() {
         let send_res = if plain_mode {
             client
@@ -699,6 +822,55 @@ pub(crate) async fn reply_with_budget(
                     );
                     return Ok((last_id, chunks_sent, overflow_saved));
                 }
+                if chunks_sent == 0 {
+                    let mut archived_name = overflow_file
+                        .as_ref()
+                        .and_then(|p| p.file_name())
+                        .and_then(|n| n.to_str())
+                        .map(str::to_string);
+                    if !overflow_saved
+                        && let Some(dir) = scratch_dir
+                        && let Some(saved_path) =
+                            save_overflow_reply_markdown(dir, msg_id, archive_source).await
+                    {
+                        overflow_saved = true;
+                        archived_name = saved_path
+                            .file_name()
+                            .and_then(|n| n.to_str())
+                            .map(str::to_string);
+                    }
+                    if !is_passive_or_proactive_limit_error(&err) {
+                        let fallback_msg = if let Some(ref name) = archived_name {
+                            format!(
+                                "⚠️ 回复发送受限（可能包含平台拦截内容或网络异常），完整内容已归档至 scratch/{name}，可回复「继续」或使用 /file 获取。"
+                            )
+                        } else {
+                            "⚠️ 回复发送受限（可能包含平台拦截内容或网络异常），请稍后重试或回复「继续」。"
+                                .to_string()
+                        };
+                        if let Ok(sent_meta) = client
+                            .send_plain_message_with_meta(target, &fallback_msg, msg_id)
+                            .await
+                        {
+                            context::record_message(
+                                &scope,
+                                sent_meta.id.as_deref(),
+                                sent_meta.ref_idx(),
+                                "AI 助手",
+                                &fallback_msg,
+                                Vec::new(),
+                                Vec::new(),
+                            );
+                            warn!(
+                                target_kind = target.kind_label(),
+                                overflow_saved,
+                                error = %format!("{err:#}"),
+                                "QQ initial chunk delivery failed; sent minimal plain-text fallback notice"
+                            );
+                            return Ok((sent_meta.id, 1, overflow_saved));
+                        }
+                    }
+                }
                 return Err(err);
             }
         }
@@ -741,6 +913,40 @@ pub(crate) async fn reply_with_budget(
     Ok((last_id, chunks_sent, overflow_saved))
 }
 
+fn contains_markdown_table(text: &str) -> bool {
+    let mut prev_had_pipe = false;
+    for line in text.lines() {
+        let trimmed = line.trim();
+        if trimmed.contains('┌') && trimmed.contains('─') && trimmed.contains('┐') {
+            return true;
+        }
+        let is_gfm_sep = trimmed.contains('|')
+            && trimmed.contains('-')
+            && trimmed
+                .bytes()
+                .all(|b| matches!(b, b'|' | b'-' | b':' | b' ' | b'\t'));
+        if prev_had_pipe && is_gfm_sep {
+            return true;
+        }
+        prev_had_pipe = trimmed.contains('|');
+    }
+    false
+}
+
+/// Returns `true` when a `/voice` reply contains code blocks, tables, URLs, or exceeds Fish
+/// Audio's 450-char spoken ceiling so we should also send a companion text reply when passive
+/// slots allow.
+#[must_use]
+fn voice_reply_needs_text_companion(display_text: &str) -> bool {
+    let cleaned = strip_emotion_tags(display_text);
+    let s = cleaned.as_ref();
+    s.contains("```")
+        || s.contains("http://")
+        || s.contains("https://")
+        || contains_markdown_table(s)
+        || s.chars().count() > 450
+}
+
 #[allow(clippy::too_many_arguments)]
 pub(crate) async fn deliver_qq_reply(
     client: &QqClient,
@@ -781,7 +987,9 @@ pub(crate) async fn deliver_qq_reply(
         )
     });
 
-    let planned_artifact_slots = count_planned_artifact_slots(&explicit_artifacts);
+    let remaining_passive_slots = QQ_PASSIVE_REPLY_LIMIT.saturating_sub(slots_already_used);
+    let planned_artifact_slots =
+        count_planned_artifact_slots(&explicit_artifacts).min(remaining_passive_slots);
 
     // Overlap rich-media `/files` uploads (`srv_send_msg: false`) with text/voice delivery so
     // images arrive immediately after the text message with zero extra sequential upload delay.
@@ -792,6 +1000,7 @@ pub(crate) async fn deliver_qq_reply(
 
         if should_send_voice {
             if let Some(ref api_key) = config.fish_api_key {
+                wait_for_in_flight_placeholder(msg_id).await;
                 match send_qq_voice(
                     client,
                     target,
@@ -815,18 +1024,23 @@ pub(crate) async fn deliver_qq_reply(
             }
         }
 
-        if !voice_sent {
-            // Always run zero-alloc `strip_emotion_tags` on QQ text replies so leaked `[calm]`
-            // cues never reach the chat after turning voice mode off.
+        let voice_text_budget = remaining_passive_slots.saturating_sub(planned_artifact_slots);
+        let send_voice_companion_text =
+            voice_sent && voice_text_budget >= 2 && voice_reply_needs_text_companion(display_text);
+
+        if !voice_sent || send_voice_companion_text {
+            // Always run code/link-aware `strip_emotion_tags` on QQ text replies so leaked `[calm]`
+            // cues never reach the chat while preserving code blocks, TOML headers, and links.
             let cleaned = strip_emotion_tags(display_text);
-            let base_text: Cow<'_, str> = if should_send_voice && config.fish_api_key.is_none() {
-                Cow::Owned(format!(
-                    "{}\n\n（未配置 fish_api_key，本条为文字回复）",
-                    cleaned.trim_end()
-                ))
-            } else {
-                cleaned
-            };
+            let base_text: Cow<'_, str> =
+                if !voice_sent && should_send_voice && config.fish_api_key.is_none() {
+                    Cow::Owned(format!(
+                        "{}\n\n（未配置 fish_api_key，本条为文字回复）",
+                        cleaned.trim_end()
+                    ))
+                } else {
+                    cleaned
+                };
 
             let mut composed = String::new();
             if let Some(prefix) = extra_notice_prefix
@@ -847,18 +1061,30 @@ pub(crate) async fn deliver_qq_reply(
                 composed.push_str(footer.trim());
             }
 
-            let (_, sent, saved) = reply_with_budget(
+            let res = reply_with_budget(
                 client,
                 target,
                 msg_id,
                 &composed,
-                slots_already_used,
+                slots_already_used.saturating_add(chunks_sent),
                 planned_artifact_slots,
                 scratch_dir,
             )
-            .await?;
-            chunks_sent += sent;
-            overflow_saved = saved;
+            .await;
+            match res {
+                Ok((_, sent, saved)) => {
+                    chunks_sent += sent;
+                    overflow_saved = saved;
+                }
+                Err(err) if voice_sent => {
+                    warn!(
+                        chat_id,
+                        error = %format!("{err:#}"),
+                        "QQ companion text reply after voice failed; keeping delivered voice"
+                    );
+                }
+                Err(err) => return Err(err),
+            }
         } else {
             let mut side_notes = Vec::new();
             if let Some(prefix) = extra_notice_prefix
@@ -894,7 +1120,12 @@ pub(crate) async fn deliver_qq_reply(
         Ok::<(usize, bool), anyhow::Error>((chunks_sent, overflow_saved))
     };
 
-    let preupload_fut = prepare_qq_artifact_uploads(client, target, &explicit_artifacts);
+    let preupload_fut = prepare_qq_artifact_uploads_with_limit(
+        client,
+        target,
+        &explicit_artifacts,
+        remaining_passive_slots,
+    );
     let (text_res, prepared_artifacts) = tokio::join!(text_delivery_fut, preupload_fut);
     let (chunks_sent, overflow_saved) = text_res?;
 
@@ -1971,5 +2202,263 @@ mod tests {
 
         drop(tx);
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn test_voice_reply_needs_text_companion_detects_code_tables_urls_and_long_text() {
+        assert!(!voice_reply_needs_text_companion(
+            "[calm]简短回答，一切正常。"
+        ));
+        assert!(voice_reply_needs_text_companion(
+            "示例代码：\n```rust\nfn main() {}\n```"
+        ));
+        assert!(voice_reply_needs_text_companion(
+            "| 项 | 值 |\n|---|---|\n| A | 1 |"
+        ));
+        assert!(voice_reply_needs_text_companion(
+            "详情请查看 https://github.com/d3intran/agygram"
+        ));
+        let long_reply = "很长的说明内容。".repeat(70); // 560 chars > 450
+        assert!(voice_reply_needs_text_companion(&long_reply));
+    }
+
+    #[tokio::test]
+    async fn test_reply_with_budget_chunks_sent_zero_sends_minimal_fallback_and_archives_scratch() {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let captured = Arc::new(std::sync::Mutex::new(Vec::<String>::new()));
+        let cap_srv = captured.clone();
+
+        let server = tokio::spawn(async move {
+            loop {
+                let Ok((mut stream, _)) = listener.accept().await else {
+                    break;
+                };
+                let cap = cap_srv.clone();
+                tokio::spawn(async move {
+                    let mut buf = Vec::with_capacity(4096);
+                    let mut tmp = [0u8; 2048];
+                    let header_end;
+                    loop {
+                        let Ok(n) = stream.read(&mut tmp).await else {
+                            return;
+                        };
+                        if n == 0 {
+                            return;
+                        }
+                        buf.extend_from_slice(&tmp[..n]);
+                        if let Some(pos) = buf.windows(4).position(|w| w == b"\r\n\r\n") {
+                            header_end = pos + 4;
+                            break;
+                        }
+                    }
+                    let headers = String::from_utf8_lossy(&buf[..header_end]).to_string();
+                    let content_len = headers
+                        .lines()
+                        .find_map(|line| {
+                            let (k, v) = line.split_once(':')?;
+                            k.trim()
+                                .eq_ignore_ascii_case("content-length")
+                                .then(|| v.trim().parse::<usize>().ok())
+                                .flatten()
+                        })
+                        .unwrap_or(0);
+                    while buf.len() < header_end + content_len {
+                        let Ok(n) = stream.read(&mut tmp).await else {
+                            return;
+                        };
+                        if n == 0 {
+                            break;
+                        }
+                        buf.extend_from_slice(&tmp[..n]);
+                    }
+                    let req_line = headers.lines().next().unwrap_or("");
+                    let body = String::from_utf8_lossy(
+                        &buf[header_end..(header_end + content_len).min(buf.len())],
+                    )
+                    .to_string();
+
+                    let (status_line, resp_body) =
+                        if req_line.starts_with("POST /app/getAppAccessToken ") {
+                            (
+                                "HTTP/1.1 200 OK",
+                                r#"{"access_token":"tok","expires_in":7200}"#,
+                            )
+                        } else {
+                            cap.lock().unwrap().push(body.clone());
+                            if body.contains("blocked-content") {
+                                (
+                                    "HTTP/1.1 400 Bad Request",
+                                    r#"{"code":40034999,"message":"content rejected"}"#,
+                                )
+                            } else {
+                                ("HTTP/1.1 200 OK", r#"{"id":"fallback_ok"}"#)
+                            }
+                        };
+
+                    let raw = format!(
+                        "{status_line}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{resp_body}",
+                        resp_body.len()
+                    );
+                    let _ = stream.write_all(raw.as_bytes()).await;
+                    let _ = stream.shutdown().await;
+                });
+            }
+        });
+
+        let dir = std::env::temp_dir().join(format!(
+            "agygram_qq_fallback_zero_test_{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+
+        let base = format!("http://{addr}");
+        let client = QqClient::new_for_test("id", "sec", &base, &base);
+        client.configure_markdown_override(Some(false));
+
+        let (sent_id, chunks_sent, overflow_saved) = reply_with_budget(
+            &client,
+            QqTarget::Group("g_fb"),
+            "m_fb_1",
+            "这里有 blocked-content 会触发拦截",
+            0,
+            0,
+            Some(&dir),
+        )
+        .await
+        .expect("chunk 0 failure must recover with minimal fallback notice");
+        assert_eq!(sent_id.as_deref(), Some("fallback_ok"));
+        assert_eq!(chunks_sent, 1);
+        assert!(overflow_saved);
+        let archived = dir.join("reply-mfb1.md");
+        assert!(archived.exists());
+        assert!(
+            std::fs::read_to_string(&archived)
+                .unwrap()
+                .contains("blocked-content")
+        );
+
+        let sent = captured.lock().unwrap();
+        assert_eq!(sent.len(), 2);
+        assert!(sent[1].contains("reply-mfb1.md"));
+
+        server.abort();
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn test_placeholder_in_flight_wait_orders_placeholder_before_chunk_1() {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let order = Arc::new(std::sync::Mutex::new(Vec::<String>::new()));
+        let order_srv = order.clone();
+
+        let server = tokio::spawn(async move {
+            loop {
+                let Ok((mut stream, _)) = listener.accept().await else {
+                    break;
+                };
+                let ord = order_srv.clone();
+                tokio::spawn(async move {
+                    let mut buf = Vec::with_capacity(4096);
+                    let mut tmp = [0u8; 2048];
+                    let header_end;
+                    loop {
+                        let Ok(n) = stream.read(&mut tmp).await else {
+                            return;
+                        };
+                        if n == 0 {
+                            return;
+                        }
+                        buf.extend_from_slice(&tmp[..n]);
+                        if let Some(pos) = buf.windows(4).position(|w| w == b"\r\n\r\n") {
+                            header_end = pos + 4;
+                            break;
+                        }
+                    }
+                    let headers = String::from_utf8_lossy(&buf[..header_end]).to_string();
+                    let content_len = headers
+                        .lines()
+                        .find_map(|line| {
+                            let (k, v) = line.split_once(':')?;
+                            k.trim()
+                                .eq_ignore_ascii_case("content-length")
+                                .then(|| v.trim().parse::<usize>().ok())
+                                .flatten()
+                        })
+                        .unwrap_or(0);
+                    while buf.len() < header_end + content_len {
+                        let Ok(n) = stream.read(&mut tmp).await else {
+                            return;
+                        };
+                        if n == 0 {
+                            break;
+                        }
+                        buf.extend_from_slice(&tmp[..n]);
+                    }
+                    let req_line = headers.lines().next().unwrap_or("");
+                    let body = String::from_utf8_lossy(
+                        &buf[header_end..(header_end + content_len).min(buf.len())],
+                    )
+                    .to_string();
+
+                    let resp_body = if req_line.starts_with("POST /app/getAppAccessToken ") {
+                        r#"{"access_token":"tok","expires_in":7200}"#
+                    } else if req_line.starts_with("DELETE ") {
+                        "{}"
+                    } else if body.contains("我想想") {
+                        // Simulate slow placeholder HTTP roundtrip (120ms)
+                        tokio::time::sleep(Duration::from_millis(120)).await;
+                        ord.lock().unwrap().push("placeholder".to_string());
+                        r#"{"id":"ph_ordered_1"}"#
+                    } else {
+                        ord.lock().unwrap().push("reply".to_string());
+                        r#"{"id":"reply_ordered_1"}"#
+                    };
+
+                    let raw = format!(
+                        "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{resp_body}",
+                        resp_body.len()
+                    );
+                    let _ = stream.write_all(raw.as_bytes()).await;
+                    let _ = stream.shutdown().await;
+                });
+            }
+        });
+
+        let base = format!("http://{addr}");
+        let client = Arc::new(QqClient::new_for_test("id", "sec", &base, &base));
+        client.configure_markdown_override(Some(false));
+
+        let guard = PlaceholderGuard::spawn_with_delay(
+            client.clone(),
+            QqTarget::C2c("u_ord"),
+            "m_ord_1",
+            "我想想...",
+            Duration::from_millis(10),
+        );
+        // Wait deterministically until the placeholder enters SENDING while its 120ms POST is in flight.
+        let wait_deadline = tokio::time::Instant::now() + Duration::from_secs(2);
+        while guard.state.load(Ordering::Acquire) == PLACEHOLDER_WAITING
+            && tokio::time::Instant::now() < wait_deadline
+        {
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+        assert_eq!(guard.suppress_if_unsent(), 1);
+
+        let _ = reply(&client, QqTarget::C2c("u_ord"), "m_ord_1", "真实回复内容")
+            .await
+            .unwrap();
+        guard.spawn_cleanup();
+
+        let seq = order.lock().unwrap().clone();
+        assert_eq!(
+            seq,
+            vec!["placeholder".to_string(), "reply".to_string()],
+            "in-flight placeholder must finish before chunk 1 is sent"
+        );
+
+        server.abort();
     }
 }

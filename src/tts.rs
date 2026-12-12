@@ -2,6 +2,7 @@ use crate::text::{decode_html_entity, find_html_tag_end};
 use anyhow::{Context, Result};
 use bytes::Bytes;
 use serde::Serialize;
+use std::borrow::Cow;
 use std::sync::{OnceLock, RwLock};
 use std::time::Duration;
 
@@ -437,7 +438,12 @@ pub fn clean_text_for_speech(text: &str) -> String {
             continue;
         }
 
-        clean_speech_line(clean_prefix, &mut line_buf);
+        let without_kaomoji = strip_kaomoji_for_tts(clean_prefix);
+        if without_kaomoji.trim().is_empty() {
+            continue;
+        }
+
+        clean_speech_line(&without_kaomoji, &mut line_buf);
 
         let cleaned = line_buf.trim();
         if !cleaned.is_empty() {
@@ -478,16 +484,912 @@ pub fn clean_text_for_speech(text: &str) -> String {
     result
 }
 
-/// Returns `true` when `tag` (the inner text of `[...]`) matches a Fish Audio emotion cue
-/// such as `calm` or `in a hurry tone` (1..=32 ASCII lowercase/space/hyphen/apostrophe chars).
+/// Explicit allowlist of Fish Audio S1/S2 emotion, tone, vocal reaction, and prosody tags.
+/// Using an explicit allowlist avoids corrupting normal prose/code/TOML bracket tokens such as
+/// `[dependencies]`, `[default]`, `[i]`, `[key]`, `[info]`, or `[x]`.
 #[inline]
 #[must_use]
 pub(crate) fn is_emotion_tag(tag: &str) -> bool {
-    !tag.is_empty()
-        && tag.len() <= 32
-        && tag
-            .chars()
-            .all(|c| c.is_ascii_lowercase() || matches!(c, ' ' | '-' | '\''))
+    matches!(
+        tag,
+        // Core & extended emotions
+        "happy"
+            | "sad"
+            | "angry"
+            | "excited"
+            | "calm"
+            | "nervous"
+            | "confident"
+            | "surprised"
+            | "satisfied"
+            | "delighted"
+            | "scared"
+            | "worried"
+            | "upset"
+            | "frustrated"
+            | "depressed"
+            | "empathetic"
+            | "embarrassed"
+            | "disgusted"
+            | "moved"
+            | "proud"
+            | "relaxed"
+            | "grateful"
+            | "curious"
+            | "sarcastic"
+            | "joyful"
+            | "anxious"
+            | "confused"
+            | "bored"
+            | "sincere"
+            | "neutral"
+            | "serious"
+            | "cheerful"
+            | "playful"
+            | "gentle"
+            | "tender"
+            | "warm"
+            | "cold"
+            | "firm"
+            | "hopeful"
+            | "relieved"
+            | "amused"
+            | "annoyed"
+            | "ashamed"
+            | "guilty"
+            | "jealous"
+            | "lonely"
+            | "nostalgic"
+            | "romantic"
+            | "shy"
+            | "tired"
+            | "sleepy"
+            | "determined"
+            | "hesitant"
+            | "skeptical"
+            | "sympathetic"
+            | "apologetic"
+            | "affectionate"
+            | "enthusiastic"
+            | "passionate"
+            | "dramatic"
+            | "melancholic"
+            | "fearful"
+            | "terrified"
+            | "furious"
+            | "enraged"
+            | "heartbroken"
+            | "ecstatic"
+            | "astonished"
+            | "shocked"
+            | "panicked"
+            | "indifferent"
+            | "disdainful"
+            | "contemptuous"
+            | "smug"
+            | "teasing"
+            | "flirty"
+            | "coy"
+            | "humble"
+            | "respectful"
+            | "reverent"
+            | "solemn"
+            | "urgent"
+            | "commanding"
+            | "persuasive"
+            | "encouraging"
+            | "reassuring"
+            | "comforting"
+            | "soothing"
+            | "dreamy"
+            | "wistful"
+            | "bittersweet"
+            | "ironic"
+            | "dry"
+            | "deadpan"
+            | "cynical"
+            | "bitter"
+            | "resentful"
+            | "defensive"
+            | "impatient"
+            | "exasperated"
+            | "overwhelmed"
+            | "exhausted"
+            | "numb"
+            | "vulnerable"
+            | "insecure"
+            | "awkward"
+            | "sheepish"
+            | "cautious"
+            | "suspicious"
+            | "guarded"
+            | "curt"
+            | "blunt"
+            | "stern"
+            | "harsh"
+            | "fierce"
+            | "menacing"
+            | "sinister"
+            | "eerie"
+            | "mysterious"
+            | "whimsical"
+            | "mischievous"
+            | "cheery"
+            | "upbeat"
+            | "lively"
+            | "energetic"
+            | "spirited"
+            | "jubilant"
+            | "triumphant"
+            | "elated"
+            | "thrilled"
+            | "content"
+            | "peaceful"
+            | "serene"
+            | "tranquil"
+            | "composed"
+            | "stoic"
+            | "focused"
+            | "thoughtful"
+            | "reflective"
+            | "pensive"
+            | "contemplative"
+            | "intrigued"
+            | "fascinated"
+            | "awed"
+            | "impressed"
+            | "appreciative"
+            | "touched"
+            | "deeply moved"
+            // Vocal reactions & non-verbal effects
+            | "laughing"
+            | "chuckling"
+            | "sobbing"
+            | "crying"
+            | "crying loudly"
+            | "sighing"
+            | "groaning"
+            | "panting"
+            | "gasping"
+            | "yawning"
+            | "snoring"
+            | "whispering"
+            | "shouting"
+            | "screaming"
+            | "singing"
+            | "humming"
+            | "giggling"
+            | "snickering"
+            | "cackling"
+            | "weeping"
+            | "whimpering"
+            | "sniffing"
+            | "sniffling"
+            | "coughing"
+            | "sneezing"
+            | "clearing throat"
+            | "clear throat"
+            | "gulping"
+            | "swallowing"
+            | "mumbling"
+            | "muttering"
+            | "stuttering"
+            | "stammering"
+            | "cheering"
+            | "clapping"
+            | "applauding"
+            | "booing"
+            | "hissing"
+            | "growling"
+            | "snarling"
+            | "purring"
+            | "kissing"
+            | "smacking lips"
+            | "clicking tongue"
+            | "whistling"
+            | "blowing"
+            | "inhaling"
+            | "exhaling"
+            | "deep breath"
+            | "heavy breathing"
+            | "laugh"
+            | "chuckle"
+            | "giggle"
+            | "snicker"
+            | "sigh"
+            | "gasp"
+            | "groan"
+            | "yawn"
+            | "cough"
+            | "sneeze"
+            | "sob"
+            | "cry"
+            | "whisper"
+            | "shout"
+            | "scream"
+            | "breath"
+            | "breathe"
+            | "pant"
+            | "chuckle softly"
+            | "laugh softly"
+            | "laughing out loud"
+            | "soft laugh"
+            | "light chuckle"
+            | "quiet sigh"
+            | "deep sigh"
+            | "sharp inhale"
+            | "sharp gasp"
+            | "audience laughing"
+            | "background laughter"
+            | "crowd cheering"
+            | "laughter"
+            | "applause"
+            | "music"
+            // Tone, delivery, intensity & prosody controls
+            | "soft tone"
+            | "in a hurry tone"
+            | "shouting tone"
+            | "whispering tone"
+            | "low tone"
+            | "high tone"
+            | "gentle tone"
+            | "warm tone"
+            | "cold tone"
+            | "serious tone"
+            | "playful tone"
+            | "sarcastic tone"
+            | "angry tone"
+            | "sad tone"
+            | "happy tone"
+            | "excited tone"
+            | "calm tone"
+            | "nervous tone"
+            | "confident tone"
+            | "urgent tone"
+            | "flat tone"
+            | "monotone"
+            | "soft-spoken"
+            | "softly"
+            | "loudly"
+            | "slowly"
+            | "quickly"
+            | "fast"
+            | "slow"
+            | "quietly"
+            | "gently"
+            | "firmly"
+            | "warmly"
+            | "coldly"
+            | "sarcastically"
+            | "playfully"
+            | "seriously"
+            | "urgently"
+            | "hesitantly"
+            | "tenderly"
+            | "cheerfully"
+            | "sadly"
+            | "angrily"
+            | "happily"
+            | "nervously"
+            | "confidently"
+            | "curiously"
+            | "empathetically"
+            | "dramatically"
+            | "monotonously"
+            | "emphasis"
+            | "emphasize"
+            | "stressed"
+            | "pause"
+            | "short pause"
+            | "long pause"
+            | "brief pause"
+            | "beat"
+            | "break"
+            | "short break"
+            | "long break"
+            | "silence"
+            | "super happy"
+            | "very happy"
+            | "very excited"
+            | "very sad"
+            | "very angry"
+            | "very calm"
+            | "slightly sad"
+            | "slightly angry"
+            | "slightly happy"
+            | "slightly nervous"
+            | "a bit nervous"
+            | "a bit sad"
+            | "a little excited"
+    )
+}
+
+fn parse_code_fence_opener(line: &str) -> Option<(u8, usize)> {
+    let trimmed = line.trim_start_matches([' ', '\t', '>']);
+    let first = *trimmed.as_bytes().first()?;
+    if first != b'`' && first != b'~' {
+        return None;
+    }
+    let count = trimmed.bytes().take_while(|&b| b == first).count();
+    if count < 3 {
+        return None;
+    }
+    if first == b'`' && trimmed.as_bytes()[count..].contains(&b'`') {
+        return None;
+    }
+    Some((first, count))
+}
+
+fn is_code_fence_closer(line: &str, fence_byte: u8, min_len: usize) -> bool {
+    let trimmed = line.trim_start_matches([' ', '\t', '>']);
+    let count = trimmed.bytes().take_while(|&b| b == fence_byte).count();
+    count >= min_len && trimmed[count..].trim_matches([' ', '\t', '\r']).is_empty()
+}
+
+/// Finds the byte index immediately after the matching closing backtick run of exact length `ticks`
+/// starting from `after_open` (no newline crossing for inline code spans).
+fn find_inline_code_end(s: &str, after_open: usize, ticks: usize) -> Option<usize> {
+    let bytes = s.as_bytes();
+    let mut i = after_open;
+    while i < bytes.len() {
+        if bytes[i] == b'\n' {
+            return None;
+        }
+        if bytes[i] == b'`' {
+            let run_start = i;
+            while i < bytes.len() && bytes[i] == b'`' {
+                i += 1;
+            }
+            if i - run_start == ticks {
+                return Some(i);
+            }
+            continue;
+        }
+        i += 1;
+    }
+    None
+}
+
+/// Returns `true` when `s[after_bracket..]` begins a Markdown link destination `(...)` on the same
+/// line, so `[calm](https://example.com)` is preserved as a link rather than stripped as a cue.
+fn is_markdown_link_dest(s: &str, after_bracket: usize) -> bool {
+    let bytes = s.as_bytes();
+    if bytes.get(after_bracket) != Some(&b'(') {
+        return false;
+    }
+    let mut depth = 1usize;
+    let mut i = after_bracket + 1;
+    while i < bytes.len() {
+        match bytes[i] {
+            b'\n' => return false,
+            b'(' => depth += 1,
+            b')' => {
+                depth -= 1;
+                if depth == 0 {
+                    return i > after_bracket + 1;
+                }
+            }
+            _ => {}
+        }
+        i += 1;
+    }
+    false
+}
+
+/// Strips allowlisted Fish Audio emotion cues (`[calm]`, `[happy]`, etc.) while leaving fenced
+/// code blocks (```` ``` ```` / `~~~`), inline code spans (`` `...` ``), Markdown links
+/// (`[label](url)`), and non-emotion bracket tokens (`[dependencies]`, `[i]`, `[x]`) intact.
+/// Borrows without allocating whenever no emotion tags are stripped.
+#[must_use]
+pub(crate) fn strip_emotion_tags(text: &str) -> Cow<'_, str> {
+    let trimmed = text.trim();
+    if !trimmed.contains('[') {
+        return Cow::Borrowed(trimmed);
+    }
+
+    let bytes = trimmed.as_bytes();
+    let mut out: Option<String> = None;
+    let mut copied_up_to = 0usize;
+    let mut i = 0usize;
+    let mut at_line_start = true;
+    let mut open_fence: Option<(u8, usize)> = None;
+
+    while i < bytes.len() {
+        if at_line_start {
+            let line_end = trimmed[i..].find('\n').map_or(bytes.len(), |rel| i + rel);
+            let line = &trimmed[i..line_end];
+            if let Some((f_byte, f_len)) = open_fence {
+                if is_code_fence_closer(line, f_byte, f_len) {
+                    open_fence = None;
+                }
+                i = (line_end + 1).min(bytes.len());
+                at_line_start = true;
+                continue;
+            }
+            if let Some(opened) = parse_code_fence_opener(line) {
+                open_fence = Some(opened);
+                i = (line_end + 1).min(bytes.len());
+                at_line_start = true;
+                continue;
+            }
+            at_line_start = false;
+        }
+
+        match bytes[i] {
+            b'\n' => {
+                i += 1;
+                at_line_start = true;
+            }
+            b'`' => {
+                let run_start = i;
+                while i < bytes.len() && bytes[i] == b'`' {
+                    i += 1;
+                }
+                let ticks = i - run_start;
+                if let Some(code_end) = find_inline_code_end(trimmed, i, ticks) {
+                    i = code_end;
+                }
+            }
+            b'[' => {
+                let after = &trimmed[i + 1..];
+                let Some(delim_pos) = after.find(['[', ']', '\n', '`']) else {
+                    break;
+                };
+                match after.as_bytes()[delim_pos] {
+                    b']' => {
+                        let tag = &after[..delim_pos];
+                        let after_close = i + 1 + delim_pos + 1;
+                        if is_emotion_tag(tag) && !is_markdown_link_dest(trimmed, after_close) {
+                            let buf =
+                                out.get_or_insert_with(|| String::with_capacity(trimmed.len()));
+                            buf.push_str(&trimmed[copied_up_to..i]);
+                            copied_up_to = after_close;
+                        }
+                        i = after_close;
+                    }
+                    b'[' => {
+                        // Advance to the inner `[` so `[outer [calm]]` still finds `[calm]`.
+                        i = i + 1 + delim_pos;
+                    }
+                    b'`' => {
+                        i = i + 1 + delim_pos;
+                    }
+                    _ => {
+                        // Newline before closing `]`.
+                        i = i + 1 + delim_pos + 1;
+                        at_line_start = true;
+                    }
+                }
+            }
+            _ => {
+                i += 1;
+            }
+        }
+    }
+
+    match out {
+        None => Cow::Borrowed(trimmed),
+        Some(mut buf) => {
+            buf.push_str(&trimmed[copied_up_to..]);
+            Cow::Owned(buf.trim().to_string())
+        }
+    }
+}
+
+#[inline]
+fn is_cjk_han(c: char) -> bool {
+    matches!(
+        c,
+        '\u{3400}'..='\u{4DBF}' | '\u{4E00}'..='\u{9FFF}' | '\u{F900}'..='\u{FAFF}'
+    )
+}
+
+#[inline]
+fn is_kaomoji_distinctive_char(c: char) -> bool {
+    matches!(
+        c,
+        // Combining diacritical marks (e.g. `•̀` in `(｡•̀ᴗ-)✧`)
+        '\u{0300}'
+            ..='\u{036F}'
+            // Halfwidth katakana marks / arms (`｡`, `･`, `ﾟ`, `ﾉ`, `ヽ`, etc.)
+            | '｡'
+            | '･'
+            | 'ﾟ'
+            | 'ﾉ'
+            | 'ヽ'
+            | 'ヾ'
+            | 'ｰ'
+            // Phonetic / modifier letters commonly used for mouths & cheeks
+            | 'ᴗ'
+            | 'ᴥ'
+            | 'ᵕ'
+            | '꒳'
+            | 'ᗜ'
+            | 'ᗢ'
+            | 'ᐕ'
+            | 'ᐞ'
+            | 'ᐤ'
+            | 'ˊ'
+            | 'ˋ'
+            | 'ˆ'
+            | 'ˇ'
+            | '˘'
+            | '˙'
+            | '˚'
+            | '˜'
+            | '˶'
+            | '˃'
+            | '˂'
+            | '˄'
+            | '˅'
+            // Greek / Cyrillic / Kannada / Arabic / Thai kaomoji glyphs
+            | 'ω'
+            | 'Ω'
+            | 'ε'
+            | 'з'
+            | 'З'
+            | 'д'
+            | 'Д'
+            | 'ф'
+            | 'Ф'
+            | 'ж'
+            | 'Ж'
+            | 'θ'
+            | 'Θ'
+            | 'σ'
+            | 'Σ'
+            | 'υ'
+            | 'Υ'
+            | 'ψ'
+            | 'Ψ'
+            | 'φ'
+            | 'Φ'
+            | 'ಥ'
+            | 'ಠ'
+            | 'ರ'
+            | 'ง'
+            | 'و'
+            | '٩'
+            | '۶'
+            // Geometric shapes / math / box drawing / Japanese kana used in faces
+            | '▽'
+            | '△'
+            | '▼'
+            | '▲'
+            | '□'
+            | '■'
+            | '○'
+            | '●'
+            | '◎'
+            | '◇'
+            | '◆'
+            | '☆'
+            | '★'
+            | '✧'
+            | '✦'
+            | '♡'
+            | '♥'
+            | '❤'
+            | '≧'
+            | '≦'
+            | '∀'
+            | '∃'
+            | '∇'
+            | '∠'
+            | '⌒'
+            | '∩'
+            | '∪'
+            | '≡'
+            | '⊙'
+            | '⊕'
+            | '⊗'
+            | '•'
+            | '・'
+            | '°'
+            | '´'
+            | '｀'
+            | '￣'
+            | '＿'
+            | '＾'
+            | '﹏'
+            | '︿'
+            | '﹀'
+            | '︶'
+            | '︵'
+            | '╭'
+            | '╮'
+            | '╰'
+            | '╯'
+            | '╥'
+            | '╦'
+            | '╩'
+            | '┻'
+            | '┳'
+            | '┃'
+            | '━'
+            | '┐'
+            | '┌'
+            | '└'
+            | '┘'
+            | '彡'
+            | 'ミ'
+            | 'っ'
+            | 'つ'
+            | 'づ'
+            | 'ノ'
+            | 'ヮ'
+            | 'へ'
+            | 'ヘ'
+            | 'ツ'
+            | 'シ'
+            | '益'
+            | '皿'
+            | '✿'
+            | '❀'
+            | '♪'
+            | '♫'
+            | '♬'
+            | '¬'
+    )
+}
+
+#[inline]
+fn is_kaomoji_arm_or_decor(c: char) -> bool {
+    matches!(
+        c,
+        '╮' | '╭'
+            | '╰'
+            | '╯'
+            | 'ヽ'
+            | 'ヾ'
+            | 'ﾉ'
+            | 'ノ'
+            | '┐'
+            | '┌'
+            | '└'
+            | '┘'
+            | '٩'
+            | 'و'
+            | '۶'
+            | 'ง'
+            | 'づ'
+            | 'つ'
+            | 'っ'
+            | 'ミ'
+            | '彡'
+            | '✧'
+            | '✦'
+            | '☆'
+            | '★'
+            | '♪'
+            | '♫'
+            | '♬'
+            | '♡'
+            | '♥'
+            | '❤'
+            | '✿'
+            | '❀'
+            | '❁'
+            | '°'
+            | 'ﾟ'
+            | '｡'
+            | '･'
+            | '・'
+            | '︵'
+            | '︶'
+            | '┻'
+            | '━'
+            | '┳'
+            | '─'
+            | '¯'
+            | '_'
+            | '\\'
+            | '/'
+            | '~'
+            | '～'
+            | '*'
+            | '+'
+            | 'σ'
+            | 'ς'
+            | 'ε'
+            | 'з'
+    )
+}
+
+#[inline]
+fn is_ascii_kaomoji_sym(c: char) -> bool {
+    matches!(
+        c,
+        '^' | '*' | '_' | '~' | ';' | '>' | '<' | '=' | '@' | '\'' | '`' | '-' | '.' | ':'
+    )
+}
+
+/// Returns `true` when the interior of `(...)` / `（...）` looks like a Japanese/Unicode or
+/// ASCII kaomoji face rather than normal prose, Chinese explanations, numbers, or code.
+fn is_kaomoji_interior(inner: &str) -> bool {
+    let char_count = inner.chars().count();
+    if char_count == 0 || char_count > 20 {
+        return false;
+    }
+
+    let mut distinctive = 0usize;
+    let mut ascii_letters = 0usize;
+    let mut ascii_sym = 0usize;
+
+    for c in inner.chars() {
+        if c == '\n' || c == '\r' || c.is_ascii_digit() {
+            return false;
+        }
+        if is_cjk_han(c) && !matches!(c, '皿' | '益') {
+            return false;
+        }
+        if is_kaomoji_distinctive_char(c) {
+            distinctive += 1;
+        } else if c.is_ascii_alphabetic() {
+            ascii_letters += 1;
+        } else if is_ascii_kaomoji_sym(c) {
+            ascii_sym += 1;
+        } else if !c.is_whitespace()
+            && matches!(c, '！' | '？' | '，' | '。' | '：' | '；' | ',' | '?' | '!')
+        {
+            // Normal sentence punctuation rarely appears inside faces; reject to stay conservative.
+            return false;
+        }
+    }
+
+    // Single-char `(ツ)` / `(シ)` only when flanked by arms (handled by caller if needed),
+    // otherwise require at least 2 chars.
+    if char_count == 1 {
+        return matches!(inner, "ツ" | "シ");
+    }
+
+    if distinctive >= 1 && ascii_letters <= 2 {
+        // Reject rare false positives where a single Unicode symbol sits next to normal words.
+        if inner.chars().any(char::is_whitespace) && distinctive < 2 {
+            return false;
+        }
+        return true;
+    }
+
+    // Strict ASCII-only kaomoji detection: e.g. `^_^`, `>_<`, `-_-`, `T_T`, `o_o`, `O_O`, `*_*`, `;_;`, `^o^`.
+    if !inner.chars().any(char::is_whitespace) {
+        if ascii_sym >= 2 && ascii_letters <= 1 {
+            return true;
+        }
+        if char_count == 3 {
+            let mut chs = inner.chars();
+            if let (Some(a), Some(mid), Some(b)) = (chs.next(), chs.next(), chs.next())
+                && mid == '_'
+                && a == b
+                && matches!(
+                    a,
+                    'T' | 'o' | 'O' | 'x' | 'X' | 'q' | 'Q' | 'u' | 'U' | 'v' | 'V'
+                )
+            {
+                return true;
+            }
+        }
+    }
+
+    false
+}
+
+fn is_table_flip_char(c: char) -> bool {
+    matches!(c, '┻' | '━' | '┳' | '─' | '┬' | '┴' | '彡' | 'ミ' | '︵')
+}
+
+/// Strips Japanese/Unicode and ASCII kaomoji (e.g. `(｡•̀ᴗ-)✧`, `(≧▽≦)`, `(*^▽^*)`,
+/// `(´･ω･`)`, `(╯°□°）╯︵ ┻━┻`, `╮(╯▽╰)╭`, `(o´ω`o)ﾉ`) before Fish Audio TTS synthesis so
+/// spoken replies don't vocalize decorative symbols while normal text replies keep them intact.
+#[must_use]
+pub fn strip_kaomoji_for_tts(text: &str) -> String {
+    if !text.contains(['(', '（']) {
+        return text.to_string();
+    }
+
+    let mut out = String::with_capacity(text.len());
+    let mut i = 0usize;
+    let bytes = text.as_bytes();
+
+    while i < bytes.len() {
+        let Some(ch) = text[i..].chars().next() else {
+            break;
+        };
+
+        if ch == '(' || ch == '（' {
+            let open_len = ch.len_utf8();
+            let after_open = i + open_len;
+            // Search for the nearest closing `)` or `）` (supporting mixed `(╯°□°）`).
+            let mut close_info: Option<(usize, usize)> = None;
+            for (rel, c2) in text[after_open..].char_indices() {
+                if c2 == '\n' || c2 == '(' || c2 == '（' {
+                    break;
+                }
+                if c2 == ')' || c2 == '）' {
+                    close_info = Some((after_open + rel, c2.len_utf8()));
+                    break;
+                }
+            }
+
+            if let Some((close_idx, close_len)) = close_info {
+                let inner = &text[after_open..close_idx];
+                if is_kaomoji_interior(inner) {
+                    // Trim any immediately attached left arm/decor characters already pushed to `out`.
+                    let mut trim_len = out.len();
+                    let mut left_decor_chars = 0usize;
+                    for (idx, prev_ch) in out.char_indices().rev() {
+                        if left_decor_chars < 4 && is_kaomoji_arm_or_decor(prev_ch) {
+                            trim_len = idx;
+                            left_decor_chars += 1;
+                        } else {
+                            break;
+                        }
+                    }
+                    // Single-char `(ツ)` requires flanking arms to avoid stripping normal parenthetical kana.
+                    let single_kana = inner.chars().count() == 1;
+                    let mut next_i = close_idx + close_len;
+                    let mut right_decor_chars = 0usize;
+                    while next_i < bytes.len() && right_decor_chars < 6 {
+                        let Some(rc) = text[next_i..].chars().next() else {
+                            break;
+                        };
+                        if is_kaomoji_arm_or_decor(rc) {
+                            next_i += rc.len_utf8();
+                            right_decor_chars += 1;
+                        } else {
+                            break;
+                        }
+                    }
+
+                    // Consume trailing table-flip glyph run after optional space (e.g. `╯︵ ┻━┻`).
+                    if right_decor_chars > 0 {
+                        let mut probe = next_i;
+                        while probe < bytes.len() && bytes[probe] == b' ' {
+                            probe += 1;
+                        }
+                        let table_start = probe;
+                        let mut table_chars = 0usize;
+                        while probe < bytes.len() && table_chars < 8 {
+                            let Some(tc) = text[probe..].chars().next() else {
+                                break;
+                            };
+                            if is_table_flip_char(tc) {
+                                probe += tc.len_utf8();
+                                table_chars += 1;
+                            } else {
+                                break;
+                            }
+                        }
+                        if table_chars >= 2 && probe > table_start {
+                            next_i = probe;
+                        }
+                    }
+
+                    if !single_kana || left_decor_chars > 0 || right_decor_chars > 0 {
+                        out.truncate(trim_len);
+                        // Collapse duplicate space when kaomoji sat between words, or drop orphaned
+                        // space right before fullwidth CJK sentence punctuation.
+                        if out.ends_with(' ') {
+                            if text[next_i..].starts_with(' ') {
+                                next_i += 1;
+                            } else if text[next_i..].chars().next().is_some_and(|c| {
+                                matches!(c, '！' | '。' | '？' | '，' | '；' | '：')
+                            }) {
+                                out.pop();
+                            }
+                        }
+                        i = next_i;
+                        continue;
+                    }
+                }
+            }
+        }
+
+        out.push(ch);
+        i += ch.len_utf8();
+    }
+
+    out.trim().to_string()
 }
 
 #[cfg(test)]
@@ -499,12 +1401,95 @@ mod tests {
         assert!(is_emotion_tag("calm"));
         assert!(is_emotion_tag("in a hurry tone"));
         assert!(is_emotion_tag("soft-spoken"));
-        assert!(is_emotion_tag("don't shout"));
+        assert!(is_emotion_tag("crying loudly"));
+        assert!(is_emotion_tag("emphasis"));
+        assert!(is_emotion_tag("break"));
+        assert!(is_emotion_tag("clear throat"));
+        // Non-emotion prose/code/TOML bracket tokens MUST NOT match.
         assert!(!is_emotion_tag(""));
         assert!(!is_emotion_tag("UPPERCASE"));
         assert!(!is_emotion_tag("123"));
         assert!(!is_emotion_tag("{\"tool\":\"x\"}"));
+        assert!(!is_emotion_tag("dependencies"));
+        assert!(!is_emotion_tag("default"));
+        assert!(!is_emotion_tag("i"));
+        assert!(!is_emotion_tag("key"));
+        assert!(!is_emotion_tag("x"));
+        assert!(!is_emotion_tag("info"));
+        assert!(!is_emotion_tag("don't shout"));
         assert!(!is_emotion_tag(&"a".repeat(33)));
+    }
+
+    #[test]
+    fn test_strip_emotion_tags_preserves_code_links_and_non_emotion_brackets() {
+        // Strips real Fish Audio emotion cues outside code/links.
+        assert_eq!(
+            strip_emotion_tags("[calm]先说结论。[excited][emphasis]太好了！"),
+            "先说结论。太好了！"
+        );
+        // Preserves TOML headers, array indices, checkboxes, and arbitrary lowercase brackets.
+        let toml_and_code = "[dependencies]\nserde = \"1.0\"\n- [x] done\nval = arr[i]";
+        let res = strip_emotion_tags(toml_and_code);
+        assert_eq!(res, toml_and_code);
+        assert!(matches!(res, Cow::Borrowed(_)));
+
+        // Skips fenced code blocks even if they contain `[calm]`.
+        let fenced = "前文 [calm]正常。\n```toml\n[calm]\n[happy]\n```\n后文 [happy]完成。";
+        assert_eq!(
+            strip_emotion_tags(fenced),
+            "前文 正常。\n```toml\n[calm]\n[happy]\n```\n后文 完成。"
+        );
+
+        // Skips inline code spans even if they contain `[calm]`.
+        let inline = "使用 `[calm]` 标签，[happy]这样更自然。";
+        assert_eq!(
+            strip_emotion_tags(inline),
+            "使用 `[calm]` 标签，这样更自然。"
+        );
+
+        // Skips Markdown links whose label happens to be an emotion word.
+        let link = "查看 [calm](https://example.com/calm) 文档，[excited]很有用！";
+        assert_eq!(
+            strip_emotion_tags(link),
+            "查看 [calm](https://example.com/calm) 文档，很有用！"
+        );
+    }
+
+    #[test]
+    fn test_strip_kaomoji_for_tts_removes_kaomoji_and_keeps_normal_parens() {
+        assert_eq!(strip_kaomoji_for_tts("好的呀 (｡•̀ᴗ-)✧"), "好的呀");
+        assert_eq!(
+            strip_kaomoji_for_tts("太棒了 (≧▽≦) 真的！"),
+            "太棒了 真的！"
+        );
+        assert_eq!(strip_kaomoji_for_tts("谢谢 (*^▽^*)"), "谢谢");
+        assert_eq!(strip_kaomoji_for_tts("嗯嗯 (´･ω･`) 明白"), "嗯嗯 明白");
+        assert_eq!(
+            strip_kaomoji_for_tts("气死我了 (╯°□°）╯︵ ┻━┻ 算了"),
+            "气死我了 算了"
+        );
+        assert_eq!(strip_kaomoji_for_tts("没办法 ╮(╯▽╰)╭"), "没办法");
+        assert_eq!(strip_kaomoji_for_tts("晚安 (o´ω`o)ﾉ"), "晚安");
+        assert_eq!(strip_kaomoji_for_tts("摊手 ¯\\_(ツ)_/¯ 结束"), "摊手 结束");
+        assert_eq!(strip_kaomoji_for_tts("加油 (^_^) (T_T)"), "加油");
+
+        // Normal Chinese/English/code/math/version parentheticals MUST remain untouched.
+        assert_eq!(
+            strip_kaomoji_for_tts("版本 (v1.9.0) 已发布（包含重要修复）。"),
+            "版本 (v1.9.0) 已发布（包含重要修复）。"
+        );
+        assert_eq!(
+            strip_kaomoji_for_tts("气温 (20°C) 适合出行，函数 foo(a_b) 正常。"),
+            "气温 (20°C) 适合出行，函数 foo(a_b) 正常。"
+        );
+        assert_eq!(
+            strip_kaomoji_for_tts("查看 [文档](https://example.com/guide) 说明"),
+            "查看 [文档](https://example.com/guide) 说明"
+        );
+
+        // Integrated into clean_text_for_speech while preserving emotion cues.
+        let spoken = clean_text_for_speech("[happy]前辈你好呀 (｡•̀ᴗ-)✧ 今天也要加油 (*^▽^*)！");
+        assert_eq!(spoken, "[happy]前辈你好呀 今天也要加油！");
     }
 
     #[test]

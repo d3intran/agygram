@@ -81,6 +81,10 @@ const KNOWN_CONFIG_KEYS: &[&str] = &[
     "qq_group_session_mode",
     "qq_default_model",
     "qq_default_effort",
+    "qq_group_memory_file",
+    "qq_markdown_enabled",
+    "qq_defang_urls",
+    "auto_cleanup_conversations",
 ];
 
 const DEPRECATED_CONFIG_KEYS: &[&str] = &["ack_reactions", "executor_timeout_secs"];
@@ -184,6 +188,22 @@ pub struct Config {
     /// Optional default effort override for newly created QQ sessions (default `Some("medium")`; empty string clears to `None` -> `default_effort`).
     #[serde(default = "default_qq_default_effort")]
     pub qq_default_effort: Option<String>,
+    /// Optional workspace-relative or absolute path to a persistent group memory file
+    /// (e.g. `"qq-group-memory.md"`) automatically injected on fresh QQ group sessions (`first_turn`).
+    #[serde(default)]
+    pub qq_group_memory_file: Option<String>,
+    /// Optional override for QQ `msg_type=2` Markdown replies: `None` = auto-probe (default),
+    /// `Some(false)` = skip probe and send plain text directly, `Some(true)` = prefer Markdown.
+    #[serde(default)]
+    pub qq_markdown_enabled: Option<bool>,
+    /// When true (default), auto-defang raw URLs and retry once if QQ `msg_type=0` rejects a reply
+    /// due to unwhitelisted domains, preventing silent reply drops.
+    #[serde(default = "default_true")]
+    pub qq_defang_urls: bool,
+    /// When true (default), periodically runs idle `agy conversations compact --yes --delete-backups`
+    /// maintenance to keep local conversation storage bounded after `agy 1.5.15+`.
+    #[serde(default = "default_true")]
+    pub auto_cleanup_conversations: bool,
 }
 
 fn redacted_str(secret: &str) -> &'static str {
@@ -250,6 +270,13 @@ impl fmt::Debug for Config {
             .field("qq_group_session_mode", &self.qq_group_session_mode)
             .field("qq_default_model", &self.qq_default_model)
             .field("qq_default_effort", &self.qq_default_effort)
+            .field("qq_group_memory_file", &self.qq_group_memory_file)
+            .field("qq_markdown_enabled", &self.qq_markdown_enabled)
+            .field("qq_defang_urls", &self.qq_defang_urls)
+            .field(
+                "auto_cleanup_conversations",
+                &self.auto_cleanup_conversations,
+            )
             .finish()
     }
 }
@@ -294,6 +321,10 @@ impl Default for Config {
             qq_group_session_mode: default_qq_group_session_mode(),
             qq_default_model: None,
             qq_default_effort: default_qq_default_effort(),
+            qq_group_memory_file: None,
+            qq_markdown_enabled: None,
+            qq_defang_urls: true,
+            auto_cleanup_conversations: true,
         }
     }
 }
@@ -307,7 +338,7 @@ fn default_executor_backend() -> String {
 }
 
 fn default_persistent_idle_timeout_secs() -> u64 {
-    180
+    360
 }
 
 fn default_acp_idle_timeout_secs() -> u64 {
@@ -327,7 +358,7 @@ fn default_auto_compact_idle_decay_secs() -> u64 {
 }
 
 fn default_auto_compact_idle_threshold_tokens() -> u64 {
-    120_000
+    95_000
 }
 
 fn default_qq_default_effort() -> Option<String> {
@@ -714,6 +745,41 @@ impl Config {
             let trimmed = raw_qq_effort.trim();
             self.qq_default_effort = (!trimmed.is_empty()).then(|| trimmed.to_string());
         }
+        if self.qq_group_memory_file.is_none() {
+            self.qq_group_memory_file =
+                env_non_empty(env_get, "AGYGRAM_QQ_GROUP_MEMORY_FILE", None);
+        }
+        if self.qq_markdown_enabled.is_none()
+            && let Some(raw_md) = env_non_empty(env_get, "AGYGRAM_QQ_MARKDOWN_ENABLED", None)
+        {
+            if raw_md.eq_ignore_ascii_case("true")
+                || raw_md == "1"
+                || raw_md.eq_ignore_ascii_case("yes")
+                || raw_md.eq_ignore_ascii_case("on")
+            {
+                self.qq_markdown_enabled = Some(true);
+            } else if raw_md.eq_ignore_ascii_case("false")
+                || raw_md == "0"
+                || raw_md.eq_ignore_ascii_case("no")
+                || raw_md.eq_ignore_ascii_case("off")
+            {
+                self.qq_markdown_enabled = Some(false);
+            }
+        }
+        if let Some(raw_defang) = env_non_empty(env_get, "AGYGRAM_QQ_DEFANG_URLS", None) {
+            self.qq_defang_urls = !(raw_defang.eq_ignore_ascii_case("false")
+                || raw_defang == "0"
+                || raw_defang.eq_ignore_ascii_case("no")
+                || raw_defang.eq_ignore_ascii_case("off"));
+        }
+        if let Some(raw_cleanup) =
+            env_non_empty(env_get, "AGYGRAM_AUTO_CLEANUP_CONVERSATIONS", None)
+        {
+            self.auto_cleanup_conversations = !(raw_cleanup.eq_ignore_ascii_case("false")
+                || raw_cleanup == "0"
+                || raw_cleanup.eq_ignore_ascii_case("no")
+                || raw_cleanup.eq_ignore_ascii_case("off"));
+        }
     }
 
     fn normalize(&mut self) {
@@ -731,6 +797,7 @@ impl Config {
         trim_opt(&mut self.qq_app_secret);
         trim_opt(&mut self.qq_default_model);
         trim_opt(&mut self.qq_default_effort);
+        trim_opt(&mut self.qq_group_memory_file);
         trim_vec(&mut self.qq_allowed_openids);
         trim_vec(&mut self.qq_admin_openids);
         trim_vec(&mut self.qq_allowed_groups);
@@ -1242,15 +1309,19 @@ qq_allowed_groups = ["GRP_LEGACY"]
         assert_eq!(def.executor_backend_enum(), ExecutorBackend::Persistent);
         assert!(def.use_persistent_backend());
         assert!(!def.use_acp_backend());
-        assert_eq!(def.persistent_idle_timeout_secs, 180);
+        assert_eq!(def.persistent_idle_timeout_secs, 360);
         assert_eq!(def.acp_idle_timeout_secs, 300);
         assert_eq!(def.auto_compact_threshold_tokens, 160_000);
         assert_eq!(def.auto_compact_idle_decay_secs, 1800);
-        assert_eq!(def.auto_compact_idle_threshold_tokens, 120_000);
+        assert_eq!(def.auto_compact_idle_threshold_tokens, 95_000);
         assert_eq!(def.qq_default_model, None);
         assert_eq!(def.qq_default_effort.as_deref(), Some("medium"));
         assert_eq!(def.effective_qq_effort(), "medium");
         assert!(def.qq_admin_openids.is_empty());
+        assert_eq!(def.qq_group_memory_file, None);
+        assert_eq!(def.qq_markdown_enabled, None);
+        assert!(def.qq_defang_urls);
+        assert!(def.auto_cleanup_conversations);
 
         let dir = std::env::temp_dir().join(format!("agygram_cfg_v18_{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);

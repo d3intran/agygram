@@ -487,13 +487,13 @@ pub fn build_effort_card(
         let _ = writeln!(text_out, "{msg}\n");
     }
     let note = if session.model.is_empty() {
-        "默认模型 (Gemini 4 Neon) 原生支持 <code>low / medium / high / xhigh</code>；若选 <code>max</code> 将在 CLI 自动对齐为 <code>xhigh</code>。"
+        "默认模型 (Gemini 4 Neon) 原生支持 <code>none / low / medium / high / xhigh</code>；若选 <code>max</code> 将在 CLI 自动对齐为 <code>xhigh</code>。"
     } else if effort_from_model_suffix(&session.model).is_some() {
         "当前模型含档位后缀；切换 Effort 时会自动匹配同家族对应后缀型号，保持 UI 与 <code>agy --model</code> 严格一致。"
     } else if !supports_effort_flag(&session.model) {
-        "当前模型 (Claude / Orchestrator / GPT-OSS) 内置固定推理预算，<code>agy</code> 不允许附加 <code>--effort</code>，此设置将保留给支持调节的模型。"
+        "当前模型内置固定推理预算，<code>agy</code> 不允许附加 <code>--effort</code>，此设置将保留给支持调节的模型。"
     } else {
-        "调整推理思考深度，将在下一轮 <code>agy</code> 执行时生效。"
+        "调整推理思考深度（<code>none</code> 表示关闭扩展思考），将在下一轮 <code>agy</code> 执行时生效。"
     };
     let _ = write!(
         text_out,
@@ -517,11 +517,15 @@ pub fn get_effort_keyboard_with_active(active: &str) -> InlineKeyboardMarkup {
     };
     InlineKeyboardMarkup::new(vec![
         vec![
+            btn("None (直出)", "none"),
             btn("Low (极速)", "low"),
             btn("Medium (均衡)", "medium"),
-            btn("High (深度)", "high"),
         ],
-        vec![btn("XHigh (超深度)", "xhigh"), btn("Max (极限)", "max")],
+        vec![
+            btn("High (深度)", "high"),
+            btn("XHigh (超深度)", "xhigh"),
+            btn("Max (极限)", "max"),
+        ],
         vec![cb_btn("« 返回控制中心", "cp:home")],
     ])
 }
@@ -1753,6 +1757,8 @@ pub async fn callback_handler(
 
     if data.starts_with("rs:") || data.starts_with("rh:") || data.starts_with("resume:") {
         if let Some(resume_id) = decode_resume_callback(&data) {
+            runtime.cancel_chat_turn(chat_id).await;
+            session_mgr.cancel_task(chat_id).await;
             if resume_id == "continue" {
                 session_mgr.resume_conversation(chat_id, None).await;
                 render_and_edit_session_card(
@@ -2379,14 +2385,16 @@ mod tests {
     fn callback_payloads_are_validated_before_mutation() {
         assert!(reject_reason("ms:gemini-4-carbon-high").is_none());
         assert!(reject_reason("ms:gemini-pro-orchestrator-argon").is_none());
-        assert!(reject_reason("ms:claude-opus-4-6-thinking").is_none());
+        assert!(reject_reason("ms:claude-opus-5-5-high").is_none());
         assert!(reject_reason("ms:default").is_none());
         assert!(reject_reason("ms:gpt-4o").is_some());
-        assert!(reject_reason("set_model:gemini-3.8-flash-high").is_none());
-        assert!(reject_reason("set_model:gemini-4-argon-medium").is_none());
+        assert!(reject_reason("set_model:gemini-4-neon-high").is_none());
+        assert!(reject_reason("set_model:gemini-4-hydrogen-medium").is_none());
         assert!(reject_reason("set_model:claude-opus-5-5-high").is_none());
         assert!(reject_reason("set_model:default").is_none());
         assert!(reject_reason("set_model:gpt-4o").is_some());
+        assert!(reject_reason("se:none").is_none());
+        assert!(reject_reason("set_effort:none").is_none());
         assert!(reject_reason("se:max").is_none());
         assert!(reject_reason("set_effort:max").is_none());
         assert!(reject_reason("set_effort:ultra").is_some());
@@ -2525,11 +2533,30 @@ mod tests {
 
     #[test]
     fn effort_whitelist_matches_the_command_surface() {
-        for e in ["low", "medium", "high", "xhigh", "max"] {
+        for e in ["none", "low", "medium", "high", "xhigh", "max"] {
             assert!(is_supported_effort(e), "{e} should be supported");
         }
-        assert!(!is_supported_effort("off"));
+        assert!(!is_supported_effort("ultra"));
         assert!(!is_supported_effort(""));
+
+        let orch_sess = ChatSession::new(
+            "/tmp".into(),
+            "gemini-pro-orchestrator".into(),
+            "auto".into(),
+            "none".into(),
+        );
+        let (eff_txt, eff_kb) = build_effort_card(&orch_sess, None);
+        assert!(
+            !eff_txt.contains("Claude / Orchestrator / GPT-OSS"),
+            "outdated Claude fixed-reasoning copy must be removed"
+        );
+        assert!(
+            eff_kb.inline_keyboard.iter().flatten().any(|btn| matches!(
+                &btn.kind,
+                teloxide::types::InlineKeyboardButtonKind::CallbackData(d) if d == "se:none"
+            )),
+            "effort keyboard must expose se:none button"
+        );
     }
 
     #[test]
