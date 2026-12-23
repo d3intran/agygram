@@ -369,9 +369,7 @@ pub async fn compact_agy_conversations_targeted(ids: &[String]) -> Result<String
     let mut clean_ids: Vec<&str> = Vec::new();
     for id in ids {
         let trimmed = id.trim();
-        if !trimmed.is_empty()
-            && crate::models::is_safe_cli_value(trimmed)
-            && seen.insert(trimmed)
+        if !trimmed.is_empty() && crate::models::is_safe_cli_value(trimmed) && seen.insert(trimmed)
         {
             clean_ids.push(trimmed);
         }
