@@ -566,6 +566,7 @@ async fn run_dual_bot_daemon(
 
 const AUTO_CLEANUP_INITIAL_GRACE: Duration = Duration::from_secs(10 * 60);
 const AUTO_CLEANUP_INTERVAL: Duration = Duration::from_secs(24 * 60 * 60);
+const AUTO_CLEANUP_BUSY_RETRY: Duration = Duration::from_secs(30 * 60);
 
 #[inline]
 #[must_use]
@@ -587,30 +588,93 @@ fn spawn_idle_conversation_maintenance(
             () = tokio::time::sleep(AUTO_CLEANUP_INITIAL_GRACE) => {}
         }
 
+        let mut last_compacted_mtime: std::collections::HashMap<String, std::time::SystemTime> =
+            std::collections::HashMap::new();
+
         loop {
             if cancel.is_cancelled() {
                 return;
             }
             let status = session_mgr.global_status_snapshot().await;
-            if is_runtime_idle_for_maintenance(&status) {
-                match executor::compact_agy_conversations().await {
-                    Ok(summary) => info!(
-                        summary = %summary,
-                        "Periodic idle `agy conversations compact` maintenance completed"
-                    ),
-                    Err(err) => warn!(
-                        error = %err,
-                        "Periodic idle `agy conversations compact` maintenance failed"
-                    ),
-                }
-            } else {
+            if !is_runtime_idle_for_maintenance(&status) {
                 debug!(
                     tg_running = status.tg_running,
                     qq_running = status.qq_running,
                     detached = status.detached_count,
                     active_slots = status.active_exec_slots,
-                    "Skipping periodic conversation maintenance while turns are active"
+                    retry_secs = AUTO_CLEANUP_BUSY_RETRY.as_secs(),
+                    "Deferring periodic conversation maintenance while turns are active"
                 );
+                tokio::select! {
+                    biased;
+                    () = cancel.cancelled() => return,
+                    () = tokio::time::sleep(AUTO_CLEANUP_BUSY_RETRY) => {}
+                }
+                continue;
+            }
+
+            let tracked = session_mgr.get_tracked_conversation_ids().await;
+            let mut chats_to_evict: Vec<i64> = Vec::new();
+            let mut target_ids: Vec<String> = Vec::new();
+            for (chat_id, conv_id) in tracked {
+                if let Some((size_bytes, mtime)) = executor::conversation_db_stats(&conv_id)
+                    && executor::conversation_db_needs_compact(
+                        size_bytes,
+                        mtime,
+                        last_compacted_mtime.get(&conv_id).copied(),
+                        executor::AUTO_COMPACT_DB_MIN_BYTES,
+                    )
+                {
+                    chats_to_evict.push(chat_id);
+                    if !target_ids.iter().any(|existing| existing == &conv_id) {
+                        target_ids.push(conv_id);
+                    }
+                }
+            }
+
+            if target_ids.is_empty() {
+                debug!("Periodic idle conversation maintenance: no modified DB >= 10 MiB");
+            } else {
+                // Evict parked idle persistent workers only for chats whose DB needs compaction so
+                // `agy conversations compact` does not skip them as "open in another process".
+                for chat_id in chats_to_evict {
+                    executor::evict_chat_worker(chat_id).await;
+                }
+
+                let recheck = session_mgr.global_status_snapshot().await;
+                if !is_runtime_idle_for_maintenance(&recheck) {
+                    debug!(
+                        retry_secs = AUTO_CLEANUP_BUSY_RETRY.as_secs(),
+                        "Turn started during idle worker eviction; deferring DB compaction"
+                    );
+                    tokio::select! {
+                        biased;
+                        () = cancel.cancelled() => return,
+                        () = tokio::time::sleep(AUTO_CLEANUP_BUSY_RETRY) => {}
+                    }
+                    continue;
+                }
+
+                match executor::compact_agy_conversations_targeted(&target_ids).await {
+                    Ok(summary) => {
+                        for conv_id in &target_ids {
+                            if let Some((_, post_mtime)) = executor::conversation_db_stats(conv_id)
+                            {
+                                last_compacted_mtime.insert(conv_id.clone(), post_mtime);
+                            }
+                        }
+                        info!(
+                            count = target_ids.len(),
+                            summary = %summary,
+                            "Periodic idle `agy conversations compact` maintenance completed"
+                        );
+                    }
+                    Err(err) => warn!(
+                        count = target_ids.len(),
+                        error = %err,
+                        "Periodic idle `agy conversations compact` maintenance failed"
+                    ),
+                }
             }
 
             tokio::select! {

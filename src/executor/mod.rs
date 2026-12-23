@@ -43,6 +43,9 @@ const CANCEL_SIGINT_GRACE: Duration = Duration::from_secs(5);
 const CLI_SUBCOMMAND_TIMEOUT: Duration = Duration::from_secs(30);
 const CLI_UPDATE_TIMEOUT: Duration = Duration::from_secs(120);
 const CONVERSATION_MAINT_TIMEOUT: Duration = Duration::from_secs(120);
+/// Minimum SQLite conversation DB size (`10 MiB`, matching `agy conversations compact`) before
+/// periodic idle maintenance targets a tracked chat conversation for lossless compaction.
+pub(crate) const AUTO_COMPACT_DB_MIN_BYTES: u64 = 10 * 1024 * 1024;
 const LOGIN_STATUS_TIMEOUT: Duration = Duration::from_secs(15);
 const AGENTS_CACHE_TTL: Duration = Duration::from_secs(600);
 const SKILL_NAMES_CACHE_TTL: Duration = Duration::from_secs(120);
@@ -238,28 +241,197 @@ pub(crate) fn is_conversation_not_found_error(text: &str) -> bool {
         && crate::text::contains_ascii_case_insensitive_str(text, "not found")
 }
 
-/// Runs `agy conversations compact --yes --delete-backups`, guarded by `metadata_cli_lock`
-/// with a 120s timeout.
-pub async fn compact_agy_conversations() -> Result<String> {
-    let out = crate::quota::run_metadata_cli_command(
-        &["conversations", "compact", "--yes", "--delete-backups"],
-        CONVERSATION_MAINT_TIMEOUT,
-        "agy conversations compact",
-    )
-    .await?;
+fn agy_conversations_dir() -> Option<PathBuf> {
+    dirs::home_dir().map(|h| h.join(".gemini/antigravity-cli/conversations"))
+}
+
+fn agy_precompact_dir() -> Option<PathBuf> {
+    dirs::home_dir().map(|h| h.join(".gemini/antigravity-cli/conversations_precompact"))
+}
+
+/// Returns `(size_bytes, modified)` for `~/.gemini/antigravity-cli/conversations/<conv_id>.db`.
+#[must_use]
+pub(crate) fn conversation_db_stats(conv_id: &str) -> Option<(u64, SystemTime)> {
+    let trimmed = conv_id.trim();
+    if trimmed.is_empty() || !crate::models::is_safe_cli_value(trimmed) {
+        return None;
+    }
+    let path = agy_conversations_dir()?.join(format!("{trimmed}.db"));
+    let meta = std::fs::metadata(path).ok()?;
+    let modified = meta.modified().ok()?;
+    Some((meta.len(), modified))
+}
+
+fn precompact_backup_exists(conv_id: &str) -> bool {
+    let trimmed = conv_id.trim();
+    if trimmed.is_empty() || !crate::models::is_safe_cli_value(trimmed) {
+        return false;
+    }
+    agy_precompact_dir().is_some_and(|dir| dir.join(format!("{trimmed}.db")).is_file())
+}
+
+/// Returns `true` when a tracked conversation `.db` meets the compaction size floor and has been
+/// modified since its last recorded maintenance compaction (preventing daily thrashing of
+/// unmodified DBs).
+#[must_use]
+pub(crate) fn conversation_db_needs_compact(
+    size_bytes: u64,
+    modified: SystemTime,
+    last_compacted_mtime: Option<SystemTime>,
+    min_bytes: u64,
+) -> bool {
+    size_bytes >= min_bytes && last_compacted_mtime.is_none_or(|prev| modified != prev)
+}
+
+async fn run_conversations_compact_raw(args: &[&str], label: &str) -> Result<String> {
+    let out =
+        crate::quota::run_metadata_cli_command(args, CONVERSATION_MAINT_TIMEOUT, label).await?;
     let combined = combine_cli_output(
         &String::from_utf8_lossy(&out.stdout),
         &String::from_utf8_lossy(&out.stderr),
     );
     let clean = strip_ansi_codes(&combined).trim().to_string();
     if !out.status.success() {
-        anyhow::bail!(
-            "agy conversations compact failed (status {:?}): {}",
-            out.status.code(),
-            clean
-        );
+        anyhow::bail!("{label} failed (status {:?}): {}", out.status.code(), clean);
     }
     Ok(clean)
+}
+
+#[must_use]
+fn summarize_compact_steps(compact_out: &str, delete_out: Option<&str>) -> String {
+    let compact_summary = compact_out
+        .lines()
+        .map(str::trim)
+        .find(|line| {
+            line.starts_with("Compacted ") || line.starts_with("No conversations to compact")
+        })
+        .unwrap_or_else(|| compact_out.trim());
+
+    let delete_summary = delete_out.and_then(|raw| {
+        let trimmed = raw.trim();
+        if trimmed.is_empty()
+            || crate::text::contains_ascii_case_insensitive_str(
+                trimmed,
+                "no pre-compact backups found",
+            )
+        {
+            return None;
+        }
+        trimmed
+            .lines()
+            .map(str::trim)
+            .find(|line| line.starts_with("Deleted "))
+            .or(Some(trimmed))
+    });
+
+    match (compact_summary.is_empty(), delete_summary) {
+        (false, Some(del)) => format!("{compact_summary} | {del}"),
+        (false, None) => compact_summary.to_string(),
+        (true, Some(del)) => del.to_string(),
+        (true, None) => "Done".to_string(),
+    }
+}
+
+/// Runs `agy conversations compact --yes` followed by `agy conversations compact --yes --delete-backups`.
+///
+/// In `agy` CLI, `--delete-backups` is an exclusive backup-deletion mode that skips compaction,
+/// so both steps must run sequentially to actually shrink idle DBs and reclaim backup copies.
+pub async fn compact_agy_conversations() -> Result<String> {
+    let compact_out = run_conversations_compact_raw(
+        &["conversations", "compact", "--yes"],
+        "agy conversations compact",
+    )
+    .await?;
+    let delete_out = match run_conversations_compact_raw(
+        &["conversations", "compact", "--yes", "--delete-backups"],
+        "agy conversations compact --delete-backups",
+    )
+    .await
+    {
+        Ok(s) => Some(s),
+        Err(err) => {
+            warn!(
+                error = %err,
+                "Post-compact backup cleanup failed; compacted DBs remain intact"
+            );
+            None
+        }
+    };
+    Ok(summarize_compact_steps(&compact_out, delete_out.as_deref()))
+}
+
+/// Losslessly compacts only the specified tracked conversation IDs (`agy conversations compact --yes <ids...>`),
+/// clearing any stale pre-compact backup for those IDs beforehand (so active growing DBs are not
+/// skipped as "already compacted") and removing the newly created duplicate backup copies once
+/// compaction succeeds. Never touches or deletes historical conversations outside `ids`.
+pub async fn compact_agy_conversations_targeted(ids: &[String]) -> Result<String> {
+    let mut seen = FxHashSet::default();
+    let mut clean_ids: Vec<&str> = Vec::new();
+    for id in ids {
+        let trimmed = id.trim();
+        if !trimmed.is_empty()
+            && crate::models::is_safe_cli_value(trimmed)
+            && seen.insert(trimmed)
+        {
+            clean_ids.push(trimmed);
+        }
+    }
+    if clean_ids.is_empty() {
+        return Ok("No eligible conversations to compact.".to_string());
+    }
+
+    let stale_backups: Vec<&str> = clean_ids
+        .iter()
+        .copied()
+        .filter(|id| precompact_backup_exists(id))
+        .collect();
+    if !stale_backups.is_empty() {
+        let mut pre_args = vec!["conversations", "compact", "--yes", "--delete-backups"];
+        pre_args.extend(stale_backups.iter().copied());
+        if let Err(err) = run_conversations_compact_raw(
+            &pre_args,
+            "agy conversations compact --delete-backups (pre)",
+        )
+        .await
+        {
+            warn!(error = %err, "Pre-compact stale backup cleanup failed; continuing");
+        }
+    }
+
+    let mut compact_args = vec!["conversations", "compact", "--yes"];
+    compact_args.extend(clean_ids.iter().copied());
+    let compact_out =
+        run_conversations_compact_raw(&compact_args, "agy conversations compact (targeted)")
+            .await?;
+
+    let created_backups: Vec<&str> = clean_ids
+        .iter()
+        .copied()
+        .filter(|id| precompact_backup_exists(id))
+        .collect();
+    let delete_out = if created_backups.is_empty() {
+        None
+    } else {
+        let mut del_args = vec!["conversations", "compact", "--yes", "--delete-backups"];
+        del_args.extend(created_backups.iter().copied());
+        match run_conversations_compact_raw(
+            &del_args,
+            "agy conversations compact --delete-backups (targeted)",
+        )
+        .await
+        {
+            Ok(s) => Some(s),
+            Err(err) => {
+                warn!(
+                    error = %err,
+                    "Post-compact backup cleanup failed; compacted DBs remain intact"
+                );
+                None
+            }
+        }
+    };
+
+    Ok(summarize_compact_steps(&compact_out, delete_out.as_deref()))
 }
 
 /// Runs `agy conversations clean --older-than <older_than> --keep-recent <keep_recent> --yes`,
@@ -4707,6 +4879,55 @@ mod tests {
         assert!(
             signals2.is_empty(),
             "newer active tool step (2 > 1) must keep blocking premature Turn1Done"
+        );
+    }
+
+    #[test]
+    fn conversation_db_compaction_helpers_filter_by_size_mtime_and_summarize() {
+        let t1 = SystemTime::UNIX_EPOCH + Duration::from_secs(1_700_000_000);
+        let t2 = SystemTime::UNIX_EPOCH + Duration::from_secs(1_700_003_600);
+
+        // Below 10 MiB floor -> skip.
+        assert!(!conversation_db_needs_compact(
+            9 * 1024 * 1024,
+            t1,
+            None,
+            AUTO_COMPACT_DB_MIN_BYTES
+        ));
+        // At/above 10 MiB and never compacted -> compact.
+        assert!(conversation_db_needs_compact(
+            10 * 1024 * 1024,
+            t1,
+            None,
+            AUTO_COMPACT_DB_MIN_BYTES
+        ));
+        // Unmodified since last compaction -> skip (prevents daily thrashing).
+        assert!(!conversation_db_needs_compact(
+            50 * 1024 * 1024,
+            t1,
+            Some(t1),
+            AUTO_COMPACT_DB_MIN_BYTES
+        ));
+        // Modified after last compaction -> compact again.
+        assert!(conversation_db_needs_compact(
+            52 * 1024 * 1024,
+            t2,
+            Some(t1),
+            AUTO_COMPACT_DB_MIN_BYTES
+        ));
+
+        let compact_raw = "Matched 1 conversation(s) to compact (49.3 MB on disk):\n  47fdd16b  49.3 MB -> 36.1 MB\nCompacted 1 conversation(s): 49.3 MB -> 36.1 MB; the 49.3 MB of originals stay in backups.";
+        let del_raw = "  47fdd16b  49.3 MB\nDeleted 1 backup(s), freed 49.3 MB.";
+        assert_eq!(
+            summarize_compact_steps(compact_raw, Some(del_raw)),
+            "Compacted 1 conversation(s): 49.3 MB -> 36.1 MB; the 49.3 MB of originals stay in backups. | Deleted 1 backup(s), freed 49.3 MB."
+        );
+        assert_eq!(
+            summarize_compact_steps(
+                "No conversations to compact.\nSkipping 1 conversation(s) open in another process.",
+                Some("No pre-compact backups found."),
+            ),
+            "No conversations to compact."
         );
     }
 }

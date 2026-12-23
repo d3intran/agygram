@@ -1521,6 +1521,21 @@ impl SessionManager {
             .collect()
     }
 
+    /// Returns all `(chat_id, conversation_id)` pairs tracked across both Telegram and QQ
+    /// sessions for targeted idle DB compaction maintenance.
+    pub async fn get_tracked_conversation_ids(&self) -> Vec<(i64, String)> {
+        let map = self.sessions.read().await;
+        map.iter()
+            .filter_map(|(&chat_id, s)| {
+                s.conversation_id
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|cid| !cid.is_empty() && crate::models::is_safe_cli_value(cid))
+                    .map(|cid| (chat_id, cid.to_string()))
+            })
+            .collect()
+    }
+
     pub async fn resume_conversation(&self, chat_id: i64, conv_id: Option<String>) {
         self.cancel_pending_bg_compact(chat_id);
         let clean_conv = conv_id.and_then(|s| {
