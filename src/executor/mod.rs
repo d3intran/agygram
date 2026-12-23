@@ -4882,10 +4882,10 @@ mod tests {
 
     #[test]
     fn conversation_db_compaction_helpers_filter_by_size_mtime_and_summarize() {
-        use std::time::SystemTime;
         use super::{
             AUTO_COMPACT_DB_MIN_BYTES, conversation_db_needs_compact, summarize_compact_steps,
         };
+        use std::time::SystemTime;
 
         let t1 = SystemTime::UNIX_EPOCH + Duration::from_secs(1_700_000_000);
         let t2 = SystemTime::UNIX_EPOCH + Duration::from_secs(1_700_003_600);
