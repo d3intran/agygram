@@ -504,6 +504,7 @@ pub(crate) struct StreamParserState {
     pub final_structured_output: Option<serde_json::Value>,
     pub is_detached_mode: bool,
     pub first_turn_completed: bool,
+    pub first_turn_step_index: Option<u64>,
     pub turn_has_unflushed_text: bool,
     pub pending_paragraph_break: bool,
     pub pending_post_turn1_events: Vec<StreamEvent>,
@@ -530,6 +531,7 @@ impl StreamParserState {
             final_structured_output: None,
             is_detached_mode: false,
             first_turn_completed: false,
+            first_turn_step_index: None,
             turn_has_unflushed_text: false,
             pending_paragraph_break: false,
             pending_post_turn1_events: Vec::new(),
@@ -541,9 +543,33 @@ impl StreamParserState {
         }
     }
 
+    /// Returns `true` if any active tool step can still block the foreground turn for
+    /// `resp_step_index`. Active tools with a strictly smaller `step_index` than a completed
+    /// `agent_response` were already backgrounded by `agy` (e.g., async `run_command` after
+    /// `WaitMsBeforeAsync`) and must not suppress `Turn1Done` detachment.
     #[inline]
-    fn has_pending_tools(&self) -> bool {
-        !self.active_tool_steps.is_empty() || self.active_anon_tools > 0
+    fn has_blocking_foreground_tools(&self, resp_step_index: Option<u64>) -> bool {
+        if self.active_anon_tools > 0 {
+            return true;
+        }
+        match resp_step_index {
+            Some(resp_idx) => self
+                .active_tool_steps
+                .iter()
+                .any(|&tool_idx| tool_idx >= resp_idx),
+            None => !self.active_tool_steps.is_empty(),
+        }
+    }
+
+    /// Returns `true` if an earlier tool step is still active when a newer `agent_response`
+    /// finishes, indicating an active backgrounded task.
+    #[inline]
+    fn has_prior_background_tools(&self, resp_step_index: Option<u64>) -> bool {
+        resp_step_index.is_some_and(|resp_idx| {
+            self.active_tool_steps
+                .iter()
+                .any(|&tool_idx| tool_idx < resp_idx)
+        })
     }
 
     fn append_grace_turn_text(&mut self, text: &str) {
@@ -579,6 +605,7 @@ impl StreamParserState {
             self.working_text = combined;
             self.first_turn_text = None;
             self.first_turn_completed = false;
+            self.first_turn_step_index = None;
             if !self.pending_post_turn1_events.is_empty() {
                 out_events.append(&mut self.pending_post_turn1_events);
             }
@@ -805,6 +832,11 @@ impl StreamParserState {
                             );
                         }
                     } else {
+                        let is_prior_background_update = idx_opt.is_some_and(|idx| {
+                            self.first_turn_step_index
+                                .is_some_and(|turn1_idx| idx < turn1_idx)
+                                && self.active_tool_steps.contains(&idx)
+                        });
                         if let Some(idx) = idx_opt {
                             self.active_tool_steps.insert(idx);
                         } else {
@@ -812,7 +844,9 @@ impl StreamParserState {
                             // step_index cannot accumulate and block turn completion indefinitely.
                             self.active_anon_tools = 1;
                         }
-                        self.resume_turn1_on_tool(decision, out_events, out_signals);
+                        if !is_prior_background_update {
+                            self.resume_turn1_on_tool(decision, out_events, out_signals);
+                        }
                         let should_emit = idx_opt.is_none_or(|idx| {
                             if self.seen_tool_steps.len() > 4096 {
                                 self.seen_tool_steps.clear();
@@ -871,8 +905,11 @@ impl StreamParserState {
                     }
                 } else if step_update.is_agent_turn_done()
                     && !self.working_text.trim().is_empty()
-                    && !self.has_pending_tools()
+                    && !self.has_blocking_foreground_tools(step_update.step_index)
                 {
+                    if self.has_prior_background_tools(step_update.step_index) {
+                        self.saw_background_activity = true;
+                    }
                     self.turn_has_unflushed_text = false;
                     self.pending_paragraph_break = false;
                     if !self.first_turn_completed {
@@ -883,6 +920,7 @@ impl StreamParserState {
                             });
                         }
                         self.first_turn_completed = true;
+                        self.first_turn_step_index = step_update.step_index;
                         self.first_turn_text = Some(captured.clone());
                         out_signals.push(TurnSignal::Turn1Done(TurnDoneData {
                             accumulated_text: captured,
@@ -4584,5 +4622,91 @@ mod tests {
         assert!(deny.iter().any(|p| p == "~/.ssh/*"));
         assert!(deny.iter().any(|p| p == "/home/tester/.config/agygram/*"));
         assert!(deny.iter().any(|p| p == "/srv/agygram/prod/*"));
+    }
+
+    #[test]
+    fn stream_parser_detaches_on_backgrounded_run_command_but_blocks_newer_foreground_tool() {
+        // Case 1: Backgrounded `run_command` (step 1744 ACTIVE) followed by a newer
+        // `agent_response` (step 1745 DONE) must emit Turn1Done with `has_background_activity`,
+        // ignore heartbeat ACTIVE frames from step 1744 during grace, and still resume if a
+        // newer foreground tool (step 1746) starts.
+        let mut state = StreamParserState::new();
+        let mut events = Vec::new();
+        let mut signals = Vec::new();
+
+        state.process_line(
+            r#"{"event":"step_update","step_update":{"step_index":1744,"step_type":"tool","state":"ACTIVE","tool_name":"run_command","tool_info":{"name":"run_command","parameters":{"CommandLine":"ssh win-2223 rm"}}}}"#,
+            DetachDecision::Pending,
+            &mut events,
+            &mut signals,
+        );
+        assert!(signals.is_empty());
+        events.clear();
+
+        state.process_line(
+            r#"{"event":"step_update","step_update":{"step_index":1745,"step_type":"agent_response","state":"DONE","text_delta":"Deleting in background..."}}"#,
+            DetachDecision::Pending,
+            &mut events,
+            &mut signals,
+        );
+        assert_eq!(signals.len(), 1);
+        let done = unwrap_turn1(&signals[0]);
+        assert_eq!(done.accumulated_text, "Deleting in background...");
+        assert!(
+            done.has_background_activity,
+            "prior active tool step must mark turn as having background activity"
+        );
+        signals.clear();
+        events.clear();
+
+        // Repeated ACTIVE frame for already-backgrounded step 1744 during grace must NOT resume.
+        state.process_line(
+            r#"{"event":"step_update","step_update":{"step_index":1744,"step_type":"tool","state":"ACTIVE","tool_name":"run_command"}}"#,
+            DetachDecision::Pending,
+            &mut events,
+            &mut signals,
+        );
+        assert!(
+            signals.is_empty(),
+            "heartbeat update from earlier backgrounded tool must not cancel detach grace"
+        );
+
+        // A strictly newer foreground tool (step 1746 > 1745) during grace MUST resume.
+        state.process_line(
+            r#"{"event":"step_update","step_update":{"step_index":1746,"step_type":"tool","state":"ACTIVE","tool_name":"read_file"}}"#,
+            DetachDecision::Pending,
+            &mut events,
+            &mut signals,
+        );
+        assert_eq!(signals, vec![TurnSignal::ToolResumed]);
+
+        // Case 2: Out-of-order preamble DONE (step 1) arriving AFTER a newer tool (step 2)
+        // started must still block Turn1Done until step 2 finishes.
+        let mut state2 = StreamParserState::new();
+        let mut events2 = Vec::new();
+        let mut signals2 = Vec::new();
+
+        state2.process_line(
+            r#"{"event":"step_update","step_update":{"step_index":1,"step_type":"agent_response","state":"ACTIVE","text_delta":"Checking..."}}"#,
+            DetachDecision::Pending,
+            &mut events2,
+            &mut signals2,
+        );
+        state2.process_line(
+            r#"{"event":"step_update","step_update":{"step_index":2,"step_type":"tool","state":"ACTIVE","tool_name":"run_command"}}"#,
+            DetachDecision::Pending,
+            &mut events2,
+            &mut signals2,
+        );
+        state2.process_line(
+            r#"{"event":"step_update","step_update":{"step_index":1,"step_type":"agent_response","state":"DONE"}}"#,
+            DetachDecision::Pending,
+            &mut events2,
+            &mut signals2,
+        );
+        assert!(
+            signals2.is_empty(),
+            "newer active tool step (2 > 1) must keep blocking premature Turn1Done"
+        );
     }
 }
