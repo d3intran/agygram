@@ -3143,9 +3143,12 @@ mod tests {
             "the next prompt must start a fresh conversation"
         );
         assert_eq!(
-            session.turn_count, 1,
-            "telemetry still records the completed turn"
+            session.turn_count, 0,
+            "stale turn from before /new must not pollute the reset conversation's counters"
         );
+        assert_eq!(session.total_input_chars, 0);
+        assert_eq!(session.total_output_chars, 0);
+        assert_eq!(session.total_duration_seconds, 0.0);
     }
 
     #[tokio::test]
