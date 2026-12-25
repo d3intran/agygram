@@ -683,7 +683,9 @@ fn spawn_idle_conversation_maintenance(
                 continue;
             }
 
-            let tracked = session_mgr.get_tracked_conversations_with_compaction().await;
+            let tracked = session_mgr
+                .get_tracked_conversations_with_compaction()
+                .await;
             let mut tracked_conv_ids: Vec<String> = Vec::with_capacity(tracked.len());
             for (_, conv_id, _, _) in &tracked {
                 if !tracked_conv_ids.iter().any(|existing| existing == conv_id) {
@@ -721,11 +723,7 @@ fn spawn_idle_conversation_maintenance(
                 if let Some((size_bytes, mtime)) =
                     executor::conversation_db_stats_async(&conv_id).await
                     && executor::conversation_db_needs_compact_with_growth(
-                        size_bytes,
-                        mtime,
-                        eff_size,
-                        eff_unix,
-                        now_unix,
+                        size_bytes, mtime, eff_size, eff_unix, now_unix,
                     )
                 {
                     chats_to_evict.push(chat_id);

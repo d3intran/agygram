@@ -1710,7 +1710,7 @@ mod tests {
         assert_eq!(url, "https://example.com/x.wav");
         assert_eq!(ext, "wav");
 
-        let built = build_attachment_filename("qq-abc123", &att, ext);
+        let built = build_attachment_filename("qq-abc123", &att, ext.as_ref());
         assert!(
             built.ends_with(".wav"),
             "WAV voice transcode must override .amr extension, got: {built}"

@@ -1021,10 +1021,8 @@ impl QqClient {
                 .and_then(|n| n.to_str())
                 .unwrap_or("attachment");
             let seq = DOWNLOAD_TMP_SEQ.fetch_add(1, Ordering::Relaxed);
-            let tmp_path = dest.with_file_name(format!(
-                ".{dest_name}.dl-{}-{seq}.tmp",
-                std::process::id()
-            ));
+            let tmp_path =
+                dest.with_file_name(format!(".{dest_name}.dl-{}-{seq}.tmp", std::process::id()));
             let mut tmp_guard = DownloadTempFileGuard::new(tmp_path.clone());
 
             let file = tokio::fs::File::create(&tmp_path).await.with_context(|| {
@@ -1054,12 +1052,10 @@ impl QqClient {
                         )));
                     }
                     writer.write_all(&chunk).await.map_err(|err| {
-                        DownloadStreamError::Fatal(
-                            anyhow::Error::new(err).context(format!(
-                                "Failed to write attachment to {}",
-                                tmp_path.display()
-                            )),
-                        )
+                        DownloadStreamError::Fatal(anyhow::Error::new(err).context(format!(
+                            "Failed to write attachment to {}",
+                            tmp_path.display()
+                        )))
                     })?;
                     total = next_total;
                 }
@@ -1748,9 +1744,7 @@ pub(crate) fn is_content_violation_error(body: &str) -> bool {
         .as_ref()
         .and_then(|e| e.message.as_deref())
         .unwrap_or(body);
-    raw_msg.contains("内容违规")
-        || raw_msg.contains("消息内容违规")
-        || raw_msg.contains("敏感词")
+    raw_msg.contains("内容违规") || raw_msg.contains("消息内容违规") || raw_msg.contains("敏感词")
 }
 
 /// Returns `true` when a delivery error wraps a QQ content-filter rejection (`40034006`).

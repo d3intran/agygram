@@ -1937,6 +1937,7 @@ mod tests {
             )
             .await;
 
+        let epoch = session_mgr.conversation_epoch(chat_id).await;
         let (tx, rx) = mpsc::channel::<StreamEvent>(16);
         let followup_handle = tokio::spawn(stream_qq_detached_followups(QqFollowupParams {
             client: client.clone(),
@@ -1945,6 +1946,8 @@ mod tests {
             target: OwnedQqTarget::C2c("u_det".to_string()),
             chat_id,
             generation: turn_gen,
+            conversation_epoch: epoch,
+            is_shared_group: false,
             msg_id: "m_orig".to_string(),
             user_prompt: "将这张图片的背景改为纯白".to_string(),
             should_send_voice: false,
@@ -1965,7 +1968,7 @@ mod tests {
         .await
         .unwrap();
         tokio::time::sleep(Duration::from_millis(80)).await;
-        let _next_gen = session_mgr.begin_turn(chat_id).await.unwrap();
+        let _ = session_mgr.cancel_and_reset_conversation(chat_id).await;
         tx.send(StreamEvent::TurnComplete {
             text: "stale turn 3 must be dropped".to_string(),
         })

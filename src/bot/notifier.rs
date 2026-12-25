@@ -617,9 +617,9 @@ where
 
     let now_instant = tokio::time::Instant::now();
     let pending_debounced_flush = cache.ledger_dirty
-        && cache
-            .last_ledger_flush
-            .is_none_or(|t| now_instant.saturating_duration_since(t) >= Duration::from_secs(LEDGER_DEBOUNCE_SECS));
+        && cache.last_ledger_flush.is_none_or(|t| {
+            now_instant.saturating_duration_since(t) >= Duration::from_secs(LEDGER_DEBOUNCE_SECS)
+        });
 
     if mtime_settled
         && cache.notified_loaded
@@ -678,7 +678,11 @@ where
                 {
                     continue;
                 }
-                if entry.file_type().await.is_ok_and(|ft| !ft.is_file() && !ft.is_symlink()) {
+                if entry
+                    .file_type()
+                    .await
+                    .is_ok_and(|ft| !ft.is_file() && !ft.is_symlink())
+                {
                     cache.mark_processed(file_name.to_owned());
                     continue;
                 }

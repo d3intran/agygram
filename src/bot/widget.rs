@@ -2806,7 +2806,8 @@ pub async fn extract_ai_widgets_with_roots(
         let Ok(meta) = tokio::fs::metadata(&resolved).await else {
             continue;
         };
-        let remaining_budget = MAX_TOTAL_WIDGET_HTML_BYTES_PER_TURN.saturating_sub(total_widget_bytes);
+        let remaining_budget =
+            MAX_TOTAL_WIDGET_HTML_BYTES_PER_TURN.saturating_sub(total_widget_bytes);
         if !meta.is_file()
             || meta.len() > MAX_STANDALONE_WIDGET_FILE_BYTES as u64
             || meta.len() > remaining_budget as u64
@@ -2825,7 +2826,8 @@ pub async fn extract_ai_widgets_with_roots(
             &html_content,
             WidgetKind::InteractiveApp,
         ) {
-            if total_widget_bytes.saturating_add(w.html.len()) > MAX_TOTAL_WIDGET_HTML_BYTES_PER_TURN
+            if total_widget_bytes.saturating_add(w.html.len())
+                > MAX_TOTAL_WIDGET_HTML_BYTES_PER_TURN
             {
                 continue;
             }
@@ -2964,9 +2966,11 @@ async fn resolve_confined_widget_file(
     let p = Path::new(candidate);
     if p.is_absolute() {
         let resolved = tokio::fs::canonicalize(p).await.ok()?;
-        return (canonical_roots.iter().any(|root| resolved.starts_with(root))
+        return (canonical_roots
+            .iter()
+            .any(|root| resolved.starts_with(root))
             && !crate::artifacts::has_hidden_component_under_roots(&resolved, canonical_roots))
-            .then_some(resolved);
+        .then_some(resolved);
     }
     for root in canonical_roots {
         let joined = root.join(p);
@@ -3457,8 +3461,8 @@ pub async fn send_widget_html_file(
     let caption = format_widget_html_file_caption(widget);
     let mut retried = false;
     loop {
-        let file = InputFile::memory(widget.html.as_bytes().to_vec())
-            .file_name(widget.file_name.clone());
+        let file =
+            InputFile::memory(widget.html.as_bytes().to_vec()).file_name(widget.file_name.clone());
         match bot
             .send_document(chat_id, file)
             .caption(caption.clone())

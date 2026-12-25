@@ -183,9 +183,7 @@ fn typo_edit_distance_with_buf(
         for j in 1..=n {
             let b_cur = b_chars[j - 1];
             let cost = usize::from(a_cur != b_cur);
-            let mut best = (prev1[j] + 1)
-                .min(curr[j - 1] + 1)
-                .min(prev1[j - 1] + cost);
+            let mut best = (prev1[j] + 1).min(curr[j - 1] + 1).min(prev1[j - 1] + cost);
             if i > 1 && j > 1 && a_cur == b_chars[j - 2] && a_chars[i - 2] == b_cur {
                 best = best.min(prev2[j - 2] + 1);
             }

@@ -95,8 +95,7 @@ fn heavy_callback_key(data: &str) -> Option<&'static str> {
 }
 
 fn try_enter_heavy_callback(chat_id: i64, action: &'static str) -> Option<InFlightCallbackGuard> {
-    let lock = INFLIGHT_HEAVY_CALLBACKS
-        .get_or_init(|| std::sync::Mutex::new(FxHashSet::default()));
+    let lock = INFLIGHT_HEAVY_CALLBACKS.get_or_init(|| std::sync::Mutex::new(FxHashSet::default()));
     let mut set = match lock.lock() {
         Ok(g) => g,
         Err(poisoned) => poisoned.into_inner(),
@@ -1820,7 +1819,9 @@ pub async fn callback_handler(
         if let Some(resume_id) = decode_resume_callback(&data) {
             runtime.cancel_chat_all(chat_id).await;
             if resume_id == "continue" {
-                session_mgr.cancel_and_resume_conversation(chat_id, None).await;
+                session_mgr
+                    .cancel_and_resume_conversation(chat_id, None)
+                    .await;
                 render_and_edit_session_card(
                     &bot,
                     target_chat,

@@ -78,11 +78,14 @@ impl DetachedDrainerGuard {
             Ok(g) => g,
             Err(p) => p.into_inner(),
         };
-        guard.entry(chat_id).or_default().push(DetachedDrainerEntry {
-            drainer_id,
-            cancel: cancel.clone(),
-            permits: Vec::new(),
-        });
+        guard
+            .entry(chat_id)
+            .or_default()
+            .push(DetachedDrainerEntry {
+                drainer_id,
+                cancel: cancel.clone(),
+                permits: Vec::new(),
+            });
         (
             Self {
                 chat_id,

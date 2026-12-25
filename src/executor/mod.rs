@@ -5482,16 +5482,20 @@ mod tests {
             .unwrap();
 
         let future_now = SystemTime::now() + Duration::from_secs(7200);
-        let removed = prune_stale_precompact_backups_in_dir(
-            &base,
-            7,
-            &["tracked-1".to_string()],
-            future_now,
-        )
-        .await;
+        let removed =
+            prune_stale_precompact_backups_in_dir(&base, 7, &["tracked-1".to_string()], future_now)
+                .await;
         assert_eq!(removed, 1);
-        assert!(tokio::fs::try_exists(base.join("tracked-1.db")).await.unwrap());
-        assert!(!tokio::fs::try_exists(base.join("orphan-1.db")).await.unwrap());
+        assert!(
+            tokio::fs::try_exists(base.join("tracked-1.db"))
+                .await
+                .unwrap()
+        );
+        assert!(
+            !tokio::fs::try_exists(base.join("orphan-1.db"))
+                .await
+                .unwrap()
+        );
         assert!(tokio::fs::try_exists(base.join("notes.txt")).await.unwrap());
 
         let _ = tokio::fs::remove_dir_all(&base).await;

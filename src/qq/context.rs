@@ -2136,7 +2136,8 @@ mod tests {
     #[test]
     fn quote_content_match_recovers_ai_sender_and_backfills_ref_idx() {
         let scope = "grp:CONTENT_MATCH_FALLBACK";
-        let ai_reply = "已帮你排查完问题，根本原因是服务端超时阈值偏低，建议先调整到 30 秒再观察。".repeat(4);
+        let ai_reply =
+            "已帮你排查完问题，根本原因是服务端超时阈值偏低，建议先调整到 30 秒再观察。".repeat(4);
         let img_path = PathBuf::from("/tmp/ai_diag_chart.png");
         // Simulate QQ omitting `ext_info.ref_idx` on outbound reply (only `msg_id` recorded).
         record_message(

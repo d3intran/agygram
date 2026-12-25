@@ -793,8 +793,7 @@ async fn execute_qq_prompt(
     };
 
     let mut turn_guard = TurnGuard::new(session_mgr.clone(), chat_id, generation);
-    let _active_speaker_guard =
-        runtime.set_active_speaker(chat_id, generation, meta.sender_openid);
+    let _active_speaker_guard = runtime.set_active_speaker(chat_id, generation, meta.sender_openid);
     if turn_cancel.is_cancelled() {
         info!(
             chat_id,
@@ -1553,15 +1552,8 @@ mod tests {
         let normal = assemble_qq_turn_prompt("你好", "#A3F2", true, "", "", false, None);
         assert_eq!(normal, "[发言人: #A3F2]\n你好");
 
-        let with_cancel = assemble_qq_turn_prompt(
-            "再答一次",
-            "#A3F2",
-            false,
-            "",
-            "",
-            true,
-            Some("上轮被拦截"),
-        );
+        let with_cancel =
+            assemble_qq_turn_prompt("再答一次", "#A3F2", false, "", "", true, Some("上轮被拦截"));
         assert!(with_cancel.contains(PENDING_CANCEL_NOTICE));
         assert!(with_cancel.contains("上轮被拦截"));
         assert!(with_cancel.ends_with("再答一次"));

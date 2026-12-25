@@ -1586,8 +1586,7 @@ mod tests {
         assert_eq!(cleaned, "标题 这是一个 加粗 测试，以及一段 代码。 结束。");
 
         // Also skip tilde fences and 4-backtick outer fences containing 3-backtick inner lines.
-        let nested_fences =
-            "前文。\n~~~python\nprint('skip')\n~~~\n中段。\n````md\n```\ninner code\n```\n````\n尾声。";
+        let nested_fences = "前文。\n~~~python\nprint('skip')\n~~~\n中段。\n````md\n```\ninner code\n```\n````\n尾声。";
         assert_eq!(clean_text_for_speech(nested_fences), "前文。 中段。 尾声。");
     }
 

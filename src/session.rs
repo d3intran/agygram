@@ -4261,10 +4261,8 @@ mod tests {
 
     #[tokio::test]
     async fn atomic_cancel_and_reset_or_resume_and_detached_preservation() {
-        let dir = std::env::temp_dir().join(format!(
-            "agygram_atomic_cancel_test_{}",
-            std::process::id()
-        ));
+        let dir =
+            std::env::temp_dir().join(format!("agygram_atomic_cancel_test_{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).unwrap();
         let mgr = SessionManager::with_storage_path(

@@ -617,7 +617,10 @@ pub(crate) async fn dispatch_prompt_with_options(
                 }
                 return Ok(());
             } else {
-                info!(chat_id, "interrupting running foreground turn due to new message");
+                info!(
+                    chat_id,
+                    "interrupting running foreground turn due to new message"
+                );
                 runtime.cancel_chat_turn(chat_id).await;
                 session_mgr.cancel_foreground_turn(chat_id).await;
                 was_interrupted = true;
@@ -671,8 +674,7 @@ pub(crate) async fn dispatch_prompt_with_options(
         turn_guard.disarm();
         info!(
             chat_id,
-            generation,
-            "turn cancelled or superseded before registration; skipping spawn"
+            generation, "turn cancelled or superseded before registration; skipping spawn"
         );
         return Ok(());
     }
@@ -788,8 +790,9 @@ async fn cleanup_cancelled_messages(
     if ids.is_empty()
         && let Some(ph) = placeholder
     {
-        match std::mem::replace(ph, PlaceholderState::Failed) {
-            PlaceholderState::Ready(id) => ids.push(id),
+        let mut prev = std::mem::replace(ph, PlaceholderState::Failed);
+        match &mut prev {
+            PlaceholderState::Ready(id) => ids.push(*id),
             PlaceholderState::Pending(handle) => {
                 if handle.is_finished() {
                     if let Ok(Some(id)) = handle.await {
@@ -1062,7 +1065,8 @@ async fn run_chat_turn(mut ctx: TurnTaskContext) -> ResponseResult<()> {
             .await
     {
         drop(exec_slot);
-        cleanup_cancelled_messages(&ctx.bot, target_chat, &[], Some(&mut initial_placeholder)).await;
+        cleanup_cancelled_messages(&ctx.bot, target_chat, &[], Some(&mut initial_placeholder))
+            .await;
         return Ok(());
     }
 
@@ -1196,7 +1200,8 @@ async fn run_chat_turn(mut ctx: TurnTaskContext) -> ResponseResult<()> {
         InitialStreamSeed::default(),
     ));
 
-    let ((exec_opt, exec_slot_opt), mut render_outcome) = tokio::join!(exec_with_cancel, render_fut);
+    let ((exec_opt, exec_slot_opt), mut render_outcome) =
+        tokio::join!(exec_with_cancel, render_fut);
     pid_task.abort();
 
     let Some(exec_result) = exec_opt else {
@@ -1320,7 +1325,9 @@ async fn run_chat_turn(mut ctx: TurnTaskContext) -> ResponseResult<()> {
                     Some(&mut render_outcome.placeholder),
                 )
                 .await;
-                ctx.session_mgr.set_pending_cancel_notice(chat_id, true).await;
+                ctx.session_mgr
+                    .set_pending_cancel_notice(chat_id, true)
+                    .await;
                 info!(
                     chat_id,
                     generation = ctx.generation,
@@ -1550,14 +1557,9 @@ async fn run_chat_turn(mut ctx: TurnTaskContext) -> ResponseResult<()> {
                     detached_cancel: detached_cancel.clone(),
                 };
                 ctx.runtime
-                    .spawn_detached_followup(
-                        chat_id,
-                        ctx.generation,
-                        detached_cancel,
-                        async move {
-                            Box::pin(stream_detached_followups(followup_params)).await;
-                        },
-                    )
+                    .spawn_detached_followup(chat_id, ctx.generation, detached_cancel, async move {
+                        Box::pin(stream_detached_followups(followup_params)).await;
+                    })
                     .await;
             } else if !ctx.turn_cancel.is_cancelled() {
                 crate::compaction::maybe_schedule_background_compact(
@@ -3241,13 +3243,8 @@ async fn stream_detached_followups(params: FollowupStreamParams) {
                 }
                 widget::deliver_widget_with_fallback(&bot, &config.bot_token, chat_id, w).await;
             }
-            media::deliver_resolved_artifacts(
-                &bot,
-                chat_id,
-                &explicit_artifacts,
-                &detached_cancel,
-            )
-            .await;
+            media::deliver_resolved_artifacts(&bot, chat_id, &explicit_artifacts, &detached_cancel)
+                .await;
         }
 
         if outcome_closed {

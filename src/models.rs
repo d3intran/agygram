@@ -1131,21 +1131,11 @@ fn normalize_model_name_in(input: &str, catalog: &ModelCatalog) -> Cow<'static, 
             Cow::Borrowed("gemini-4-carbon-low")
         }
         // Gemini Helium (and legacy Flash shorthands mapped to live Helium)
-        "gemini-helium-xhigh" | "helium-xhigh" | "he-xhigh" => {
-            Cow::Borrowed("gemini-helium-xhigh")
+        "gemini-helium-xhigh" | "helium-xhigh" | "he-xhigh" => Cow::Borrowed("gemini-helium-xhigh"),
+        "gemini-helium-high" | "gemini-helium" | "helium" | "he" | "helium-high" | "he-high"
+        | "flash" | "flash-high" | "3.8" | "3.8-flash" | "gemini-3.8" | "3.8-high" => {
+            Cow::Borrowed("gemini-helium-high")
         }
-        "gemini-helium-high"
-        | "gemini-helium"
-        | "helium"
-        | "he"
-        | "helium-high"
-        | "he-high"
-        | "flash"
-        | "flash-high"
-        | "3.8"
-        | "3.8-flash"
-        | "gemini-3.8"
-        | "3.8-high" => Cow::Borrowed("gemini-helium-high"),
         "gemini-helium-medium"
         | "helium-med"
         | "helium-medium"

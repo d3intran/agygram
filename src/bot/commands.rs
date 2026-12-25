@@ -400,7 +400,9 @@ async fn handle_resume(
         let recents = AgyExecutor::list_recent_conversations(8).await;
         if recents.is_empty() {
             runtime.cancel_chat_all(chat_id.0).await;
-            session_mgr.cancel_and_resume_conversation(chat_id.0, None).await;
+            session_mgr
+                .cancel_and_resume_conversation(chat_id.0, None)
+                .await;
             send_html(
                 bot,
                 chat_id,
