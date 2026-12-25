@@ -2373,7 +2373,8 @@ mod tests {
         assert_eq!(out, CommandOutcome::Handled);
 
         // Active conversation `/compact api` emits true native `/compact api` prompt!
-        mgr.resume_conversation(chat_id, Some("conv_test_1".to_string()))
+        let _ = mgr
+            .cancel_and_resume_conversation(chat_id, Some("conv_test_1".to_string()))
             .await;
         let out = handle_qq_command(
             &client,

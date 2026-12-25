@@ -295,20 +295,8 @@ fn agy_precompact_dir() -> Option<PathBuf> {
     dirs::home_dir().map(|h| h.join(".gemini/antigravity-cli/conversations_precompact"))
 }
 
-/// Returns `(size_bytes, modified)` for `~/.gemini/antigravity-cli/conversations/<conv_id>.db`.
-#[must_use]
-pub(crate) fn conversation_db_stats(conv_id: &str) -> Option<(u64, SystemTime)> {
-    let trimmed = conv_id.trim();
-    if trimmed.is_empty() || !crate::models::is_safe_cli_value(trimmed) {
-        return None;
-    }
-    let path = agy_conversations_dir()?.join(format!("{trimmed}.db"));
-    let meta = std::fs::metadata(path).ok()?;
-    let modified = meta.modified().ok()?;
-    Some((meta.len(), modified))
-}
-
-/// Async variant of [`conversation_db_stats`] using non-blocking `tokio::fs::metadata`.
+/// Returns `(size_bytes, modified)` for `~/.gemini/antigravity-cli/conversations/<conv_id>.db`
+/// using non-blocking `tokio::fs::metadata`.
 pub async fn conversation_db_stats_async(conv_id: &str) -> Option<(u64, SystemTime)> {
     let trimmed = conv_id.trim();
     if trimmed.is_empty() || !crate::models::is_safe_cli_value(trimmed) {
@@ -331,6 +319,7 @@ fn precompact_backup_exists(conv_id: &str) -> bool {
 /// Returns `true` when a tracked conversation `.db` meets the compaction size floor and has been
 /// modified since its last recorded maintenance compaction (preventing daily thrashing of
 /// unmodified DBs).
+#[cfg(test)]
 #[must_use]
 pub(crate) fn conversation_db_needs_compact(
     size_bytes: u64,

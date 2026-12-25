@@ -454,6 +454,7 @@ pub fn looks_sensitive(name: &str) -> bool {
 }
 
 /// Computes the Unicode character-level Levenshtein edit distance between `a` and `b`.
+#[cfg(test)]
 #[must_use]
 pub fn levenshtein_distance(a: &str, b: &str) -> usize {
     if a == b {

@@ -845,6 +845,7 @@ impl SessionManager {
     }
 
     /// Configures per-channel default model and effort for newly created QQ sessions.
+    #[cfg(test)]
     #[must_use]
     pub fn with_qq_defaults(mut self, qq_model: String, qq_effort: String) -> Self {
         self.qq_default_model = qq_model;
@@ -854,6 +855,7 @@ impl SessionManager {
 
     /// Loads persisted sessions from `storage_path`, creating its parent directory once and
     /// migrating any legacy QQ session keys found for `qq_openids` / `qq_groups`.
+    #[cfg(test)]
     #[must_use]
     pub fn load_from_storage(
         storage_path: PathBuf,
@@ -1635,6 +1637,7 @@ impl SessionManager {
         }
     }
 
+    #[cfg(test)]
     pub async fn reset_conversation(&self, chat_id: i64) {
         self.cancel_pending_bg_compact(chat_id);
         self.mutate_and_save(chat_id, false, apply_reset_conversation_fields)
@@ -1818,6 +1821,7 @@ impl SessionManager {
         }
     }
 
+    #[cfg(test)]
     pub async fn resume_conversation(&self, chat_id: i64, conv_id: Option<String>) {
         self.cancel_pending_bg_compact(chat_id);
         let clean_conv = conv_id.and_then(|s| {
