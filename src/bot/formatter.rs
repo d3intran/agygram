@@ -881,11 +881,22 @@ impl TelegramFormatter {
     /// `&amp;` HTML entities, and keeps compact `<pre>` blocks intact when they fit in one chunk.
     #[must_use]
     pub fn split_html_chunks(html: &str, max_chunk_size: usize) -> Vec<String> {
+        Self::split_html_chunks_with_visible_len(html, max_chunk_size).0
+    }
+
+    /// Splits `html` like [`Self::split_html_chunks`] and also returns the total visible UTF-16
+    /// length computed during chunking so streaming renderers avoid a redundant second full scan.
+    #[must_use]
+    pub fn split_html_chunks_with_visible_len(
+        html: &str,
+        max_chunk_size: usize,
+    ) -> (Vec<String>, usize) {
         let max_raw_bytes = max_chunk_size.saturating_mul(4);
-        if html.len() <= max_chunk_size
-            || (html.len() <= max_raw_bytes && Self::visible_utf16_len(html) <= max_chunk_size)
-        {
-            return vec![html.to_string()];
+        if html.len() <= max_raw_bytes {
+            let vis = Self::visible_utf16_len(html);
+            if vis <= max_chunk_size {
+                return (vec![html.to_string()], vis);
+            }
         }
 
         let use_markers = max_chunk_size >= MIN_MARKER_CHUNK_SIZE;
@@ -905,6 +916,7 @@ impl TelegramFormatter {
         let mut raw_chunks: Vec<String> = Vec::new();
         let mut current_chunk = String::with_capacity(max_chunk_size.min(8192));
         let mut current_utf16 = 0usize;
+        let mut total_visible_utf16 = 0usize;
         let mut open_tags: Vec<OpenTag<'_>> = Vec::new();
         let mut closing_scratch: Vec<&str> = Vec::new();
         let mut has_body_content = false;
@@ -946,6 +958,10 @@ impl TelegramFormatter {
             }
 
             let line_utf16 = Self::visible_utf16_len(line);
+            total_visible_utf16 = total_visible_utf16.saturating_add(line_utf16);
+            if line_idx > 0 {
+                total_visible_utf16 = total_visible_utf16.saturating_add(1);
+            }
             let line_closing_after =
                 Self::closing_bytes_after(&open_tags, line, &mut closing_scratch);
             let fits_with_nl = current_utf16 + line_utf16 < utf16_limit
@@ -1065,7 +1081,7 @@ impl TelegramFormatter {
 
         let total = raw_chunks.len();
         if total <= 1 {
-            return raw_chunks;
+            return (raw_chunks, total_visible_utf16);
         }
 
         let mut final_chunks = Vec::with_capacity(total);
@@ -1083,7 +1099,7 @@ impl TelegramFormatter {
             final_chunks.push(balanced.into_owned());
         }
 
-        final_chunks
+        (final_chunks, total_visible_utf16)
     }
 }
 

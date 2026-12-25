@@ -91,51 +91,63 @@ fn normalize_attachment_url(raw: &str) -> Cow<'_, str> {
     }
 }
 
-fn attachment_extension(att: &MessageAttachment) -> &'static str {
+fn sanitized_filename_extension(filename: Option<&str>) -> Option<String> {
+    let raw = filename?.trim();
+    let ext = Path::new(raw).extension()?.to_str()?.trim();
+    if (1..=10).contains(&ext.len()) && ext.bytes().all(|b| b.is_ascii_alphanumeric()) {
+        Some(ext.to_ascii_lowercase())
+    } else {
+        None
+    }
+}
+
+fn attachment_extension(att: &MessageAttachment) -> Cow<'static, str> {
     let raw_ct = att.content_type.as_deref().unwrap_or("");
     let mime = raw_ct.split(';').next().unwrap_or("").trim();
     if mime.eq_ignore_ascii_case("image/png") {
-        "png"
+        Cow::Borrowed("png")
     } else if mime.eq_ignore_ascii_case("image/gif") {
-        "gif"
+        Cow::Borrowed("gif")
     } else if mime.eq_ignore_ascii_case("image/webp") {
-        "webp"
+        Cow::Borrowed("webp")
     } else if mime.eq_ignore_ascii_case("image/bmp") {
-        "bmp"
+        Cow::Borrowed("bmp")
     } else if mime.eq_ignore_ascii_case("image/jpeg") || mime.eq_ignore_ascii_case("image/jpg") {
-        "jpg"
+        Cow::Borrowed("jpg")
     } else if mime.eq_ignore_ascii_case("video/mp4") {
-        "mp4"
+        Cow::Borrowed("mp4")
     } else if mime.eq_ignore_ascii_case("video/webm") {
-        "webm"
+        Cow::Borrowed("webm")
     } else if mime.eq_ignore_ascii_case("video/quicktime") {
-        "mov"
+        Cow::Borrowed("mov")
     } else if mime.eq_ignore_ascii_case("voice") || mime.eq_ignore_ascii_case("audio/wav") {
-        "wav"
+        Cow::Borrowed("wav")
     } else if mime.eq_ignore_ascii_case("audio/mpeg") || mime.eq_ignore_ascii_case("audio/mp3") {
-        "mp3"
+        Cow::Borrowed("mp3")
     } else if mime.eq_ignore_ascii_case("audio/ogg") {
-        "ogg"
+        Cow::Borrowed("ogg")
     } else if mime.eq_ignore_ascii_case("application/pdf") {
-        "pdf"
+        Cow::Borrowed("pdf")
     } else if mime.eq_ignore_ascii_case("application/zip") {
-        "zip"
+        Cow::Borrowed("zip")
     } else if mime.eq_ignore_ascii_case("application/json") {
-        "json"
+        Cow::Borrowed("json")
     } else if mime.eq_ignore_ascii_case("text/plain") {
-        "txt"
+        Cow::Borrowed("txt")
     } else if mime.eq_ignore_ascii_case("text/markdown") {
-        "md"
+        Cow::Borrowed("md")
     } else if mime.eq_ignore_ascii_case("text/csv") {
-        "csv"
+        Cow::Borrowed("csv")
+    } else if let Some(ext) = sanitized_filename_extension(att.filename.as_deref()) {
+        Cow::Owned(ext)
     } else {
-        "bin"
+        Cow::Borrowed("bin")
     }
 }
 
 /// Voice notes are recorded as SILK/AMR, which agy cannot read; QQ also serves a WAV transcode,
 /// so use that when present and keep SILK only as the last resort.
-fn attachment_source(att: &MessageAttachment) -> (Cow<'_, str>, &'static str) {
+fn attachment_source(att: &MessageAttachment) -> (Cow<'_, str>, Cow<'static, str>) {
     if att
         .content_type
         .as_deref()
@@ -146,9 +158,9 @@ fn attachment_source(att: &MessageAttachment) -> (Cow<'_, str>, &'static str) {
             .as_deref()
             .filter(|url| !url.trim().is_empty())
         {
-            return (normalize_attachment_url(wav), "wav");
+            return (normalize_attachment_url(wav), Cow::Borrowed("wav"));
         }
-        return (normalize_attachment_url(&att.url), "silk");
+        return (normalize_attachment_url(&att.url), Cow::Borrowed("silk"));
     }
     (
         normalize_attachment_url(&att.url),
@@ -180,7 +192,7 @@ fn is_stable_hex_hash(s: &str) -> bool {
 /// filename (e.g. `7A1FEC7127F2D275426635BEFAFB14A3.jpg` or `{7A1FEC71-...}.jpg`) or URL
 /// (`?md5=...` or hex hash path segment) so repeated quotes of the same image share one cached
 /// `mqq-<hash>.<ext>` file on disk.
-fn extract_stable_content_hash(att: &MessageAttachment, url: &str) -> Option<String> {
+pub(crate) fn extract_stable_content_hash(att: &MessageAttachment, url: &str) -> Option<String> {
     if let Some(filename) = att.filename.as_deref() {
         let trimmed = filename.trim();
         if let Some(stem) = Path::new(trimmed).file_stem().and_then(|s| s.to_str()) {
@@ -234,11 +246,7 @@ fn extract_stable_content_hash(att: &MessageAttachment, url: &str) -> Option<Str
 
 /// Computes the target scratch filename for an inbound attachment, ensuring WAV voice transcodes
 /// never keep misleading `.amr`/`.silk` extensions from `att.filename`.
-fn build_attachment_filename(
-    dedup_token: &str,
-    att: &MessageAttachment,
-    ext: &'static str,
-) -> String {
+fn build_attachment_filename(dedup_token: &str, att: &MessageAttachment, ext: &str) -> String {
     let fallback = format!("attachment.{ext}");
     let mut name = safe_attachment_name(dedup_token, att.filename.as_deref(), &fallback);
     if ext == "wav" {
@@ -266,13 +274,40 @@ fn build_dedup_attachment_filename(
     url: &str,
     dedup_id: Option<&str>,
     idx: usize,
-    ext: &'static str,
+    ext: &str,
 ) -> String {
     if let Some(hash) = extract_stable_content_hash(att, url) {
         return format!("mqq-{hash}.{ext}");
     }
     let dedup_token = attachment_dedup_token(dedup_id, url, idx, ext);
     build_attachment_filename(&dedup_token, att, ext)
+}
+
+/// Returns candidate local `scratch/` paths where `att` would be stored (including transcoded
+/// `.jpg` variants for PNG/BMP) so quote resolution can check per-attachment existence accurately.
+#[must_use]
+pub(crate) fn expected_attachment_local_candidates(
+    att: &MessageAttachment,
+    scratch_dir: &Path,
+    dedup_id: Option<&str>,
+    idx: usize,
+) -> Vec<PathBuf> {
+    let (url, ext) = attachment_source(att);
+    if url.is_empty() {
+        return Vec::new();
+    }
+    let name = build_dedup_attachment_filename(att, &url, dedup_id, idx, ext.as_ref());
+    let primary = scratch_dir.join(name);
+    let mut candidates = vec![primary.clone()];
+    if attachment_is_image(att)
+        && primary
+            .extension()
+            .and_then(|e| e.to_str())
+            .is_some_and(|e| e.eq_ignore_ascii_case("png") || e.eq_ignore_ascii_case("bmp"))
+    {
+        candidates.push(primary.with_extension("jpg"));
+    }
+    candidates
 }
 
 async fn cached_attachment_size(path: &Path) -> Option<u64> {
@@ -328,7 +363,7 @@ async fn download_one_attachment(
         };
     }
 
-    let name = build_dedup_attachment_filename(att, &url, dedup_id, idx, ext);
+    let name = build_dedup_attachment_filename(att, &url, dedup_id, idx, ext.as_ref());
     let dest = scratch_dir.join(&name);
     let label = if attachment_is_image(att) {
         "Image"
@@ -505,11 +540,14 @@ fn is_overflow_reply_archive(file_name: &str) -> bool {
     file_name.starts_with("reply-") && file_name.ends_with(".md")
 }
 
-/// Identifies orphaned image-downscale temp files (`scratch/.*.resize-*`), pruned after 1 hour.
+/// Identifies orphaned image-downscale or download temp files (`scratch/.*.resize-*`,
+/// `scratch/.*.dl-*.tmp`), pruned after 1 hour.
 #[inline]
 #[must_use]
 fn is_orphaned_resize_temp(file_name: &str) -> bool {
-    file_name.starts_with('.') && file_name.contains(".resize-")
+    file_name.starts_with('.')
+        && (file_name.contains(".resize-")
+            || (file_name.contains(".dl-") && file_name.ends_with(".tmp")))
 }
 
 /// Spawns a throttled (at most once per hour per `scratch_dir`) background GC pass to keep
@@ -641,7 +679,7 @@ async fn cleanup_old_scratch_attachments_with_limits_ext(
                 removed_count += 1;
                 removed_bytes = removed_bytes.saturating_add(len);
             }
-        } else if is_auto_att {
+        } else if is_auto_att || is_reply_archive {
             survivors.push((entry.path(), len, modified));
         }
     }
@@ -1295,8 +1333,19 @@ pub(crate) async fn deliver_prepared_qq_artifacts_with_slots(
     let mut sent_count = 0usize;
     let mut used_slots = slots_already_used;
     let mut limit_exhausted = false;
+    let mut skipped_overflow = prepared.skipped_overflow;
+    let total_items = prepared.items.len();
 
-    for item in prepared.items {
+    for (idx, item) in prepared.items.into_iter().enumerate() {
+        if used_slots >= QQ_PASSIVE_REPLY_LIMIT {
+            skipped_overflow = skipped_overflow.saturating_add(total_items - idx);
+            warn!(
+                used_slots,
+                remaining_items = total_items - idx,
+                "QQ passive 5-slot budget already reached before artifact dispatch; skipping remaining artifacts"
+            );
+            break;
+        }
         match item {
             PreparedArtifactItem::Sensitive { path, file_name } => {
                 warn!(path = %path.display(), "QQ chat: refusing to auto-send sensitive-looking artifact");
@@ -1458,8 +1507,8 @@ pub(crate) async fn deliver_prepared_qq_artifacts_with_slots(
         }
     }
 
-    if prepared.skipped_overflow > 0 && !limit_exhausted && used_slots < QQ_PASSIVE_REPLY_LIMIT {
-        let skipped = prepared.skipped_overflow;
+    if skipped_overflow > 0 && !limit_exhausted && used_slots < QQ_PASSIVE_REPLY_LIMIT {
+        let skipped = skipped_overflow;
         if let Ok((_, chunks, _)) = reply_with_budget(
             client,
             target,
@@ -2285,11 +2334,63 @@ mod tests {
         )
         .await;
         assert_eq!(sent, 0);
-        // Must stop immediately after item 1's 40034128+40034105 (2 POSTs), NEVER sending fallback
-        // notices, item 2, or overflow notice!
+        assert_eq!(
+            message_posts.load(Ordering::SeqCst),
+            2,
+            "must stop after item 1's 40034128+40034105"
+        );
+
+        // When all 5 passive slots are already consumed before artifact dispatch, 0 HTTP POSTs
+        // should be attempted.
+        let prepared_full = PreparedQqArtifacts {
+            items: vec![PreparedArtifactItem::Empty {
+                path: dir.join("a.png"),
+                file_name: "a.png".into(),
+            }],
+            skipped_overflow: 0,
+        };
+        let sent_when_full = deliver_prepared_qq_artifacts_with_slots(
+            &client,
+            QqTarget::Group("g1"),
+            "m_full",
+            prepared_full,
+            QQ_PASSIVE_REPLY_LIMIT,
+        )
+        .await;
+        assert_eq!(sent_when_full, 0);
         assert_eq!(message_posts.load(Ordering::SeqCst), 2);
 
         server.abort();
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn attachment_extension_falls_back_to_sanitized_filename_extension() {
+        let png_no_ct = MessageAttachment {
+            url: "https://cdn.example/x".into(),
+            content_type: None,
+            filename: Some("7A1FEC7127F2D275426635BEFAFB14A3.PNG".into()),
+            size: None,
+            voice_wav_url: None,
+        };
+        assert_eq!(attachment_extension(&png_no_ct), "png");
+
+        let pdf_octet = MessageAttachment {
+            url: "https://cdn.example/y".into(),
+            content_type: Some("application/octet-stream".into()),
+            filename: Some("report.pdf".into()),
+            size: None,
+            voice_wav_url: None,
+        };
+        assert_eq!(attachment_extension(&pdf_octet), "pdf");
+
+        let unsafe_ext = MessageAttachment {
+            url: "https://cdn.example/z".into(),
+            content_type: None,
+            filename: Some("weird.a/b".into()),
+            size: None,
+            voice_wav_url: None,
+        };
+        assert_eq!(attachment_extension(&unsafe_ext), "bin");
     }
 }

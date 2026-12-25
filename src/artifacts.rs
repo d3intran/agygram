@@ -102,7 +102,10 @@ pub(crate) fn is_binary_executable_extension(ext: &str) -> bool {
 /// Returns `true` if `resolved` enters any dot-prefixed hidden path component relative to its
 /// matching canonical root (e.g. `.env`, `.git`, `.ssh`, `.config`, `.gemini`).
 #[must_use]
-fn has_hidden_component_under_roots(resolved: &Path, canonical_roots: &[PathBuf]) -> bool {
+pub(crate) fn has_hidden_component_under_roots(
+    resolved: &Path,
+    canonical_roots: &[PathBuf],
+) -> bool {
     if resolved
         .file_name()
         .and_then(|n| n.to_str())
@@ -1332,15 +1335,18 @@ pub(crate) async fn collect_explicit_deliverables_with_brain_async(
                 if let Some(name) = entry.file_name().to_str()
                     && !name.starts_with('.')
                     && !looks_sensitive(name)
-                    && let Some(ext) = Path::new(name).extension().and_then(|e| e.to_str())
                 {
-                    let ext_lower = ext.to_ascii_lowercase();
-                    if !is_binary_executable_extension(&ext_lower)
-                        && (is_allowed_workspace_deliverable(&ext_lower)
-                            || is_scratch_document_extension(&ext_lower)
-                            || prompt_names_file(user_prompt, Path::new(name)))
-                    {
+                    if entry.file_type().await.is_ok_and(|ft| ft.is_dir()) {
                         entries.insert(name.to_owned());
+                    } else if let Some(ext) = Path::new(name).extension().and_then(|e| e.to_str()) {
+                        let ext_lower = ext.to_ascii_lowercase();
+                        if !is_binary_executable_extension(&ext_lower)
+                            && (is_allowed_workspace_deliverable(&ext_lower)
+                                || is_scratch_document_extension(&ext_lower)
+                                || prompt_names_file(user_prompt, Path::new(name)))
+                        {
+                            entries.insert(name.to_owned());
+                        }
                     }
                 }
             }

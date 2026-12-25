@@ -11,7 +11,6 @@
 //!   that uses `sendWidget` in eligible private chats and seamlessly degrades to playable `.html`
 //!   file attachments or formatted Telegram HTML summaries when `sendWidget` is unavailable.
 
-use crate::bot::formatter::TelegramFormatter;
 use crate::text;
 use flate2::Compression;
 use flate2::write::ZlibEncoder;
@@ -40,7 +39,12 @@ pub const MAX_WIDGET_DATA_BYTES: usize = 1024;
 /// Maximum file size when loading `.widget.html` artifacts from workspace for fallback `.html` delivery.
 pub const MAX_STANDALONE_WIDGET_FILE_BYTES: usize = 512 * 1024;
 
-const TELEGRAM_TEXT_LIMIT: usize = 4000;
+/// Maximum number of widgets compiled/delivered per single assistant turn.
+pub const MAX_WIDGETS_PER_TURN: usize = 4;
+
+/// Maximum aggregate HTML bytes across all widgets in a single turn (1 MB).
+pub const MAX_TOTAL_WIDGET_HTML_BYTES_PER_TURN: usize = 1024 * 1024;
+
 const MAX_CAPTION_CHARS: usize = 1024;
 const DEFAULT_TELEGRAM_API_BASE: &str = "https://api.telegram.org";
 const HTTP_CONNECT_TIMEOUT: Duration = Duration::from_secs(10);
@@ -162,11 +166,17 @@ const fn hash_bot_token(bot_token: &str) -> u64 {
 }
 
 fn is_send_widget_not_allowed_error(err: &WidgetError) -> bool {
-    matches!(
-        err,
-        WidgetError::ApiError { code: 400, description }
-            if description.contains("INPUT_MEDIA_WIDGET_NOT_ALLOWED")
-    )
+    match err {
+        WidgetError::ApiError {
+            code: 400,
+            description,
+        } => {
+            description.contains("INPUT_MEDIA_WIDGET_NOT_ALLOWED")
+                || text::contains_ascii_case_insensitive_str(description, "method not found")
+        }
+        WidgetError::ApiError { code: 404, .. } => true,
+        _ => false,
+    }
 }
 
 fn is_send_widget_cached_unavailable(bot_token: &str) -> bool {
@@ -758,7 +768,13 @@ pub fn minify_widget_html(html: &str) -> String {
         out.push_str(&html[tag_abs..open_end]);
 
         let close_tag = kind.close_tag();
-        let Some(close_rel) = lower[open_end..].find(close_tag) else {
+        let close_rel = match kind {
+            RawBlockKind::Script => find_script_close_tag(&html[open_end..], &lower[open_end..]),
+            RawBlockKind::Style | RawBlockKind::Pre | RawBlockKind::Textarea => {
+                lower[open_end..].find(close_tag)
+            }
+        };
+        let Some(close_rel) = close_rel else {
             out.push_str(&html[open_end..]);
             break;
         };
@@ -812,6 +828,105 @@ fn find_next_open_tag(lower_html: &str, open_prefix: &str) -> Option<usize> {
         }
         start = after;
     }
+    None
+}
+
+/// Locates the closing `</script>` tag in `lower_rest` while skipping matches inside JS
+/// single/double-quoted strings, template literals, and `//` or `/* */` comments.
+fn find_script_close_tag(js_rest: &str, lower_rest: &str) -> Option<usize> {
+    let bytes = js_rest.as_bytes();
+    let lower_bytes = lower_rest.as_bytes();
+    let mut i = 0usize;
+    let mut in_single = false;
+    let mut in_double = false;
+    let mut in_template = false;
+    let mut in_line_comment = false;
+    let mut in_block_comment = false;
+
+    while i < bytes.len() {
+        let b = bytes[i];
+        if in_line_comment {
+            if b == b'\n' {
+                in_line_comment = false;
+            }
+            i += 1;
+            continue;
+        }
+        if in_block_comment {
+            if b == b'*' && bytes.get(i + 1) == Some(&b'/') {
+                in_block_comment = false;
+                i += 2;
+            } else {
+                i += 1;
+            }
+            continue;
+        }
+        if in_single {
+            if b == b'\\' {
+                i = (i + 2).min(bytes.len());
+                continue;
+            }
+            if b == b'\'' || b == b'\n' {
+                in_single = false;
+            }
+            i += 1;
+            continue;
+        }
+        if in_double {
+            if b == b'\\' {
+                i = (i + 2).min(bytes.len());
+                continue;
+            }
+            if b == b'"' || b == b'\n' {
+                in_double = false;
+            }
+            i += 1;
+            continue;
+        }
+        if in_template {
+            if b == b'\\' {
+                i = (i + 2).min(bytes.len());
+                continue;
+            }
+            if b == b'`' {
+                in_template = false;
+            }
+            i += 1;
+            continue;
+        }
+
+        if b == b'/' && bytes.get(i + 1) == Some(&b'/') {
+            in_line_comment = true;
+            i += 2;
+            continue;
+        }
+        if b == b'/' && bytes.get(i + 1) == Some(&b'*') {
+            in_block_comment = true;
+            i += 2;
+            continue;
+        }
+        if b == b'\'' {
+            in_single = true;
+            i += 1;
+            continue;
+        }
+        if b == b'"' {
+            in_double = true;
+            i += 1;
+            continue;
+        }
+        if b == b'`' {
+            in_template = true;
+            i += 1;
+            continue;
+        }
+
+        if b == b'<' && lower_bytes[i..].starts_with(b"</script>") {
+            return Some(i);
+        }
+        i += 1;
+    }
+
     None
 }
 
@@ -2482,6 +2597,7 @@ pub fn extract_ai_widgets(markdown: &str) -> (String, Vec<OutboundWidget>) {
 
     let mut cleaned = String::with_capacity(markdown.len());
     let mut widgets = Vec::new();
+    let mut total_widget_bytes = 0usize;
     let mut active: Option<ActiveFence> = None;
     let mut raw_block_buffer = String::new();
     let mut widget_seq = 0usize;
@@ -2498,6 +2614,7 @@ pub fn extract_ai_widgets(markdown: &str) -> (String, Vec<OutboundWidget>) {
                         segment,
                         &mut cleaned,
                         &mut widgets,
+                        &mut total_widget_bytes,
                         &mut widget_seq,
                     );
                     raw_block_buffer.clear();
@@ -2542,6 +2659,7 @@ fn handle_closed_fence(
     closing_segment: &str,
     cleaned: &mut String,
     widgets: &mut Vec<OutboundWidget>,
+    total_widget_bytes: &mut usize,
     widget_seq: &mut usize,
 ) {
     match finished.kind {
@@ -2550,6 +2668,13 @@ fn handle_closed_fence(
             cleaned.push_str(closing_segment);
         }
         FenceKind::Widget => {
+            if widgets.len() >= MAX_WIDGETS_PER_TURN {
+                warn!(
+                    limit = MAX_WIDGETS_PER_TURN,
+                    "per-turn widget count cap reached; ignoring extra tg-widget block"
+                );
+                return;
+            }
             *widget_seq += 1;
             let title = if finished.title_hint.is_empty() {
                 extract_html_title(&finished.body)
@@ -2564,7 +2689,21 @@ fn handle_closed_fence(
                 &finished.body,
                 WidgetKind::InteractiveApp,
             ) {
-                Ok(w) => widgets.push(w),
+                Ok(w) => {
+                    if total_widget_bytes.saturating_add(w.html.len())
+                        > MAX_TOTAL_WIDGET_HTML_BYTES_PER_TURN
+                    {
+                        warn!(
+                            current = *total_widget_bytes,
+                            added = w.html.len(),
+                            limit = MAX_TOTAL_WIDGET_HTML_BYTES_PER_TURN,
+                            "per-turn aggregate widget HTML byte cap reached; skipping widget"
+                        );
+                        return;
+                    }
+                    *total_widget_bytes = total_widget_bytes.saturating_add(w.html.len());
+                    widgets.push(w);
+                }
                 Err(err) => {
                     warn!(error = %err, "failed to compile tg-widget block; keeping raw markdown");
                     cleaned.push_str(raw_block_buffer);
@@ -2573,10 +2712,31 @@ fn handle_closed_fence(
             }
         }
         FenceKind::Card => {
+            if widgets.len() >= MAX_WIDGETS_PER_TURN {
+                warn!(
+                    limit = MAX_WIDGETS_PER_TURN,
+                    "per-turn widget count cap reached; ignoring extra tg-card block"
+                );
+                return;
+            }
             match CustomCardSpec::from_json(&finished.body)
                 .and_then(|spec| OutboundWidget::from_custom_card(&spec))
             {
-                Ok(w) => widgets.push(w),
+                Ok(w) => {
+                    if total_widget_bytes.saturating_add(w.html.len())
+                        > MAX_TOTAL_WIDGET_HTML_BYTES_PER_TURN
+                    {
+                        warn!(
+                            current = *total_widget_bytes,
+                            added = w.html.len(),
+                            limit = MAX_TOTAL_WIDGET_HTML_BYTES_PER_TURN,
+                            "per-turn aggregate widget HTML byte cap reached; skipping card"
+                        );
+                        return;
+                    }
+                    *total_widget_bytes = total_widget_bytes.saturating_add(w.html.len());
+                    widgets.push(w);
+                }
                 Err(err) => {
                     warn!(error = %err, "failed to compile tg-card JSON; keeping raw markdown");
                     cleaned.push_str(raw_block_buffer);
@@ -2595,8 +2755,11 @@ pub async fn extract_ai_widgets_with_roots(
     allow_prose_widget_files: bool,
 ) -> (String, Vec<OutboundWidget>) {
     let (cleaned, mut widgets) = extract_ai_widgets(markdown);
+    let mut total_widget_bytes: usize = widgets.iter().map(|w| w.html.len()).sum();
     if !allow_prose_widget_files
         || allowed_dirs.is_empty()
+        || widgets.len() >= MAX_WIDGETS_PER_TURN
+        || total_widget_bytes >= MAX_TOTAL_WIDGET_HTML_BYTES_PER_TURN
         || !text::contains_ascii_case_insensitive_str(markdown, ".widget.html")
     {
         return (cleaned, widgets);
@@ -2616,6 +2779,11 @@ pub async fn extract_ai_widgets_with_roots(
 
     let mut seen_paths: Vec<PathBuf> = Vec::new();
     for token in markdown.split_whitespace() {
+        if widgets.len() >= MAX_WIDGETS_PER_TURN
+            || total_widget_bytes >= MAX_TOTAL_WIDGET_HTML_BYTES_PER_TURN
+        {
+            break;
+        }
         let Some(candidate_str) = extract_widget_file_candidate(token) else {
             continue;
         };
@@ -2638,7 +2806,11 @@ pub async fn extract_ai_widgets_with_roots(
         let Ok(meta) = tokio::fs::metadata(&resolved).await else {
             continue;
         };
-        if !meta.is_file() || meta.len() > MAX_STANDALONE_WIDGET_FILE_BYTES as u64 {
+        let remaining_budget = MAX_TOTAL_WIDGET_HTML_BYTES_PER_TURN.saturating_sub(total_widget_bytes);
+        if !meta.is_file()
+            || meta.len() > MAX_STANDALONE_WIDGET_FILE_BYTES as u64
+            || meta.len() > remaining_budget as u64
+        {
             continue;
         }
 
@@ -2653,6 +2825,11 @@ pub async fn extract_ai_widgets_with_roots(
             &html_content,
             WidgetKind::InteractiveApp,
         ) {
+            if total_widget_bytes.saturating_add(w.html.len()) > MAX_TOTAL_WIDGET_HTML_BYTES_PER_TURN
+            {
+                continue;
+            }
+            total_widget_bytes = total_widget_bytes.saturating_add(w.html.len());
             widgets.push(w);
         }
     }
@@ -2787,15 +2964,15 @@ async fn resolve_confined_widget_file(
     let p = Path::new(candidate);
     if p.is_absolute() {
         let resolved = tokio::fs::canonicalize(p).await.ok()?;
-        return canonical_roots
-            .iter()
-            .any(|root| resolved.starts_with(root))
+        return (canonical_roots.iter().any(|root| resolved.starts_with(root))
+            && !crate::artifacts::has_hidden_component_under_roots(&resolved, canonical_roots))
             .then_some(resolved);
     }
     for root in canonical_roots {
         let joined = root.join(p);
         if let Ok(resolved) = tokio::fs::canonicalize(&joined).await
             && resolved.starts_with(root)
+            && !crate::artifacts::has_hidden_component_under_roots(&resolved, canonical_roots)
         {
             return Some(resolved);
         }
@@ -3277,14 +3454,25 @@ pub async fn send_widget_html_file(
     chat_id: ChatId,
     widget: &OutboundWidget,
 ) -> ResponseResult<()> {
-    let file =
-        InputFile::memory(widget.html.as_bytes().to_vec()).file_name(widget.file_name.clone());
     let caption = format_widget_html_file_caption(widget);
-    bot.send_document(chat_id, file)
-        .caption(caption)
-        .parse_mode(ParseMode::Html)
-        .await?;
-    Ok(())
+    let mut retried = false;
+    loop {
+        let file = InputFile::memory(widget.html.as_bytes().to_vec())
+            .file_name(widget.file_name.clone());
+        match bot
+            .send_document(chat_id, file)
+            .caption(caption.clone())
+            .parse_mode(ParseMode::Html)
+            .await
+        {
+            Ok(_) => return Ok(()),
+            Err(teloxide::RequestError::RetryAfter(secs)) if !retried => {
+                retried = true;
+                tokio::time::sleep(Duration::from_secs(u64::from(secs.seconds()) + 1)).await;
+            }
+            Err(err) => return Err(err),
+        }
+    }
 }
 
 /// Delivers an [`OutboundWidget`] with automatic fallback:
@@ -3373,22 +3561,7 @@ pub async fn deliver_widget_with_fallback(
 }
 
 async fn send_html_fallback_chunks(bot: &Bot, chat_id: ChatId, html: &str) {
-    let chunks = TelegramFormatter::split_html_chunks(html, TELEGRAM_TEXT_LIMIT);
-    for chunk in chunks {
-        if let Err(err) = bot
-            .send_message(chat_id, &chunk)
-            .parse_mode(ParseMode::Html)
-            .await
-        {
-            warn!(chat_id = chat_id.0, error = ?err, "HTML card fallback rejected; stripping tags");
-            let plain = text::strip_html_tags(&chunk);
-            if !plain.trim().is_empty()
-                && let Err(plain_err) = bot.send_message(chat_id, plain).await
-            {
-                warn!(chat_id = chat_id.0, error = ?plain_err, "plain fallback send failed");
-            }
-        }
-    }
+    crate::bot::pipeline::send_html_chunks(bot, chat_id, html).await;
 }
 
 // ============================================================================
@@ -4113,5 +4286,46 @@ fn regular_code() {}
         assert!(cap.contains("</b>\n<i>"));
         assert!(cap.ends_with("</i>"));
         assert!(!cap.contains("<测试>"));
+    }
+
+    #[test]
+    fn test_minifier_respects_script_close_tag_inside_js_strings_and_comments() {
+        let html = r#"<div>hi</div><script>const tag = "</script>"; /* </script> */ var ok = 1;</script><p>after</p>"#;
+        let min = minify_widget_html(html);
+        assert!(min.contains(r#"const tag = "</script>";"#));
+        assert!(min.contains("var ok = 1;</script><p>after</p>"));
+    }
+
+    #[test]
+    fn test_send_widget_not_allowed_caches_404_and_method_not_found() {
+        assert!(is_send_widget_not_allowed_error(&WidgetError::ApiError {
+            code: 404,
+            description: "Not Found".to_string(),
+        }));
+        assert!(is_send_widget_not_allowed_error(&WidgetError::ApiError {
+            code: 400,
+            description: "Bad Request: method not found".to_string(),
+        }));
+        assert!(is_send_widget_not_allowed_error(&WidgetError::ApiError {
+            code: 400,
+            description: "Bad Request: INPUT_MEDIA_WIDGET_NOT_ALLOWED".to_string(),
+        }));
+        assert!(!is_send_widget_not_allowed_error(&WidgetError::ApiError {
+            code: 429,
+            description: "Too Many Requests".to_string(),
+        }));
+    }
+
+    #[test]
+    fn test_extract_ai_widgets_enforces_per_turn_count_cap() {
+        let mut md = String::new();
+        for i in 1..=6 {
+            let _ = write!(
+                md,
+                "```tg-card\n{{\"title\":\"Card {i}\",\"summary\":\"ok\"}}\n```\n\n"
+            );
+        }
+        let (_, widgets) = extract_ai_widgets(&md);
+        assert_eq!(widgets.len(), MAX_WIDGETS_PER_TURN);
     }
 }

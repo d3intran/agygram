@@ -21,6 +21,7 @@ use super::{
 use anyhow::{Context, Result};
 use rustc_hash::FxHashMap;
 use serde::Serialize;
+use std::borrow::Cow;
 use std::collections::VecDeque;
 use std::process::Stdio;
 use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
@@ -49,7 +50,13 @@ static PERSISTENT_IDLE_TIMEOUT_SECS: AtomicU64 =
 static PERSISTENT_MAX_CONCURRENT_AGY: AtomicUsize = AtomicUsize::new(DEFAULT_MAX_CONCURRENT_AGY);
 static PERSISTENT_POOL: OnceLock<Arc<PersistentWorkerPool>> = OnceLock::new();
 static DETACHED_DRAINER_SEQ: AtomicU64 = AtomicU64::new(1);
-type DetachedDrainerMap = FxHashMap<i64, Vec<(u64, Vec<OwnedSemaphorePermit>)>>;
+struct DetachedDrainerEntry {
+    drainer_id: u64,
+    cancel: CancellationToken,
+    permits: Vec<OwnedSemaphorePermit>,
+}
+
+type DetachedDrainerMap = FxHashMap<i64, Vec<DetachedDrainerEntry>>;
 static DETACHED_DRAINERS: OnceLock<StdMutex<DetachedDrainerMap>> = OnceLock::new();
 
 fn detached_drainers() -> &'static StdMutex<DetachedDrainerMap> {
@@ -64,20 +71,25 @@ pub(crate) struct DetachedDrainerGuard {
 }
 
 impl DetachedDrainerGuard {
-    pub(crate) fn register(chat_id: i64) -> Self {
+    pub(crate) fn register(chat_id: i64) -> (Self, CancellationToken) {
         let drainer_id = DETACHED_DRAINER_SEQ.fetch_add(1, Ordering::Relaxed);
+        let cancel = CancellationToken::new();
         let mut guard = match detached_drainers().lock() {
             Ok(g) => g,
             Err(p) => p.into_inner(),
         };
-        guard
-            .entry(chat_id)
-            .or_default()
-            .push((drainer_id, Vec::new()));
-        Self {
-            chat_id,
+        guard.entry(chat_id).or_default().push(DetachedDrainerEntry {
             drainer_id,
-        }
+            cancel: cancel.clone(),
+            permits: Vec::new(),
+        });
+        (
+            Self {
+                chat_id,
+                drainer_id,
+            },
+            cancel,
+        )
     }
 }
 
@@ -90,8 +102,8 @@ impl Drop for DetachedDrainerGuard {
             };
             let mut permits = Vec::new();
             if let Some(entries) = guard.get_mut(&self.chat_id) {
-                if let Some(pos) = entries.iter().position(|(id, _)| *id == self.drainer_id) {
-                    permits = entries.remove(pos).1;
+                if let Some(pos) = entries.iter().position(|e| e.drainer_id == self.drainer_id) {
+                    permits = entries.remove(pos).permits;
                 }
                 if entries.is_empty() {
                     guard.remove(&self.chat_id);
@@ -100,6 +112,23 @@ impl Drop for DetachedDrainerGuard {
             permits
         };
         drop(removed_permits);
+    }
+}
+
+/// Cancels every currently running detached drainer/reaper task (called on daemon shutdown).
+pub(crate) fn cancel_all_detached_drainers() {
+    let tokens: Vec<CancellationToken> = {
+        let guard = match detached_drainers().lock() {
+            Ok(g) => g,
+            Err(p) => p.into_inner(),
+        };
+        guard
+            .values()
+            .flat_map(|entries| entries.iter().map(|e| e.cancel.clone()))
+            .collect()
+    };
+    for tok in tokens {
+        tok.cancel();
     }
 }
 
@@ -112,9 +141,9 @@ pub fn attach_detached_permit(chat_id: i64, permit: OwnedSemaphorePermit) {
         Err(p) => p.into_inner(),
     };
     if let Some(entries) = guard.get_mut(&chat_id)
-        && let Some((_, permits)) = entries.last_mut()
+        && let Some(entry) = entries.last_mut()
     {
-        permits.push(permit);
+        entry.permits.push(permit);
         return;
     }
     drop(guard);
@@ -190,39 +219,78 @@ fn is_memory_pressure_high_from_readings(
     false
 }
 
+#[must_use]
+fn parse_cgroup_v2_rel_path(content: &str) -> Option<String> {
+    for line in content.lines() {
+        if let Some(raw_path) = line.strip_prefix("0::") {
+            let trimmed = raw_path.trim().trim_start_matches('/');
+            return Some(trimmed.to_string());
+        }
+    }
+    None
+}
+
 #[cfg(target_os = "linux")]
-fn is_memory_pressure_high() -> bool {
-    let mem_avail = std::fs::read_to_string("/proc/meminfo")
-        .ok()
-        .and_then(|s| parse_meminfo_available_kib(&s));
-    let cg_cur = std::fs::read_to_string("/sys/fs/cgroup/memory.current")
+async fn read_cgroup_memory_pair(cg_dir: &str) -> (Option<u64>, Option<u64>) {
+    let cur = tokio::fs::read_to_string(format!("{cg_dir}/memory.current"))
+        .await
         .ok()
         .and_then(|s| parse_cgroup_memory_bytes(&s));
-    let cg_limit = std::fs::read_to_string("/sys/fs/cgroup/memory.high")
+    let high = tokio::fs::read_to_string(format!("{cg_dir}/memory.high"))
+        .await
         .ok()
-        .and_then(|s| parse_cgroup_memory_bytes(&s))
-        .or_else(|| {
-            std::fs::read_to_string("/sys/fs/cgroup/memory.max")
-                .ok()
-                .and_then(|s| parse_cgroup_memory_bytes(&s))
-        });
+        .and_then(|s| parse_cgroup_memory_bytes(&s));
+    let limit = match high {
+        Some(v) => Some(v),
+        None => tokio::fs::read_to_string(format!("{cg_dir}/memory.max"))
+            .await
+            .ok()
+            .and_then(|s| parse_cgroup_memory_bytes(&s)),
+    };
+    (cur, limit)
+}
+
+#[cfg(target_os = "linux")]
+async fn is_memory_pressure_high() -> bool {
+    let mem_avail = tokio::fs::read_to_string("/proc/meminfo")
+        .await
+        .ok()
+        .and_then(|s| parse_meminfo_available_kib(&s));
+
+    let cg_rel = tokio::fs::read_to_string("/proc/self/cgroup")
+        .await
+        .ok()
+        .and_then(|s| parse_cgroup_v2_rel_path(&s));
+
+    let (cg_cur, cg_limit) = if let Some(rel) = cg_rel.filter(|r| !r.is_empty()) {
+        let sub_dir = format!("/sys/fs/cgroup/{rel}");
+        let pair = read_cgroup_memory_pair(&sub_dir).await;
+        if pair.0.is_some() {
+            pair
+        } else {
+            read_cgroup_memory_pair("/sys/fs/cgroup").await
+        }
+    } else {
+        read_cgroup_memory_pair("/sys/fs/cgroup").await
+    };
+
     is_memory_pressure_high_from_readings(mem_avail, cg_cur, cg_limit)
 }
 
 #[cfg(not(target_os = "linux"))]
-fn is_memory_pressure_high() -> bool {
+async fn is_memory_pressure_high() -> bool {
     false
 }
 
 #[cfg(target_os = "linux")]
-fn read_process_rss_kib(pid: u32) -> Option<u64> {
+async fn read_process_rss_kib(pid: u32) -> Option<u64> {
     let path = format!("/proc/{pid}/status");
-    let content = std::fs::read_to_string(path).ok()?;
+    let content = tokio::fs::read_to_string(path).await.ok()?;
     parse_proc_status_vm_rss_kib(&content)
 }
 
 #[cfg(not(target_os = "linux"))]
-fn read_process_rss_kib(_pid: u32) -> Option<u64> {
+async fn read_process_rss_kib(_pid: u32) -> Option<u64> {
     None
 }
 
@@ -239,9 +307,9 @@ fn compute_effective_idle_timeout_secs(configured_secs: u64, high_memory_pressur
     }
 }
 
-fn effective_idle_timeout_secs() -> u64 {
+async fn effective_idle_timeout_secs() -> u64 {
     let raw = PERSISTENT_IDLE_TIMEOUT_SECS.load(Ordering::Relaxed);
-    let high_pressure = raw > 0 && is_memory_pressure_high();
+    let high_pressure = raw > 0 && is_memory_pressure_high().await;
     let timeout = compute_effective_idle_timeout_secs(raw, high_pressure);
     if high_pressure && timeout < raw {
         debug!(
@@ -251,6 +319,70 @@ fn effective_idle_timeout_secs() -> u64 {
         );
     }
     timeout
+}
+
+/// Returns `true` when an init/startup error is deterministic (auth/eligibility/invalid model or
+/// flag) so falling back to a cold one-shot `Print` spawn would only waste RAM and time failing
+/// identically.
+#[must_use]
+pub(crate) fn is_deterministic_init_error(msg: &str) -> bool {
+    let lower = msg.to_ascii_lowercase();
+    lower.contains("eligibility check failed")
+        || lower.contains("not eligible")
+        || lower.contains("invalid model selection")
+        || lower.contains("invalid model")
+        || lower.contains("unknown model")
+        || lower.contains("has no \"")
+        || lower.contains("authentication required")
+        || lower.contains("not logged in")
+        || lower.contains("login required")
+        || lower.contains("unauthenticated")
+        || lower.contains("accounts.google.com/v3/signin")
+        || lower.contains("invalid_grant")
+        || lower.contains("invalid flag")
+        || lower.contains("unknown flag")
+        || lower.contains("flag provided but not defined")
+}
+
+/// Redacts sensitive query strings on raw Google OAuth / sign-in URLs (such as
+/// `accounts.google.com/v3/signin/continue?...`) before surfacing errors to chats or logs.
+#[must_use]
+pub(crate) fn redact_oauth_urls(text: &str) -> Cow<'_, str> {
+    const MARKERS: &[&str] = &[
+        "accounts.google.com/v3/signin",
+        "accounts.google.com/o/oauth2",
+    ];
+    if !MARKERS.iter().any(|m| text.contains(m)) {
+        return Cow::Borrowed(text);
+    }
+    let mut out = String::with_capacity(text.len());
+    let mut cursor = 0usize;
+    while cursor < text.len() {
+        let rest = &text[cursor..];
+        let next_match = MARKERS
+            .iter()
+            .filter_map(|m| rest.find(m).map(|pos| (pos, *m)))
+            .min_by_key(|(pos, _)| *pos);
+        let Some((rel_pos, marker)) = next_match else {
+            out.push_str(rest);
+            break;
+        };
+        let after_marker = cursor + rel_pos + marker.len();
+        let tail = &text[after_marker..];
+        // Find end of URL token (whitespace or closing delimiter).
+        let url_end_rel = tail
+            .find(|c: char| c.is_whitespace() || matches!(c, '"' | '\'' | ')' | ']' | '>' | ','))
+            .unwrap_or(tail.len());
+        let url_suffix = &tail[..url_end_rel];
+        if let Some(q_idx) = url_suffix.find('?') {
+            out.push_str(&text[cursor..after_marker + q_idx]);
+            out.push_str("?[REDACTED]");
+        } else {
+            out.push_str(&text[cursor..after_marker + url_end_rel]);
+        }
+        cursor = after_marker + url_end_rel;
+    }
+    Cow::Owned(out)
 }
 
 fn effective_max_concurrent_agy() -> usize {
@@ -486,10 +618,13 @@ pub(crate) fn build_persistent_command(params: &ExecutionParams<'_>) -> Command 
     cmd.env("LC_ALL", "C.UTF-8");
 
     // CRITICAL: NEVER pass `-p` / `--print` with `--input-format stream-json`.
+    // Pass `--no-server` so standalone persistent workers stay isolated in their own process group
+    // for deterministic watchdog inspection and signal_process_tree control.
     cmd.arg("--input-format")
         .arg("stream-json")
         .arg("--output-format")
         .arg("stream-json")
+        .arg("--no-server")
         .arg("--dangerously-skip-permissions");
 
     if let Some(conv_id) = params
@@ -862,7 +997,7 @@ impl PersistentWorkerPool {
                 ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
                 loop {
                     ticker.tick().await;
-                    let timeout_secs = effective_idle_timeout_secs();
+                    let timeout_secs = effective_idle_timeout_secs().await;
                     let stale = {
                         let mut guard = pool.lock_idle();
                         let mut evicted = Vec::new();
@@ -900,6 +1035,7 @@ impl PersistentWorkerPool {
         self.active_persistent
             .load(Ordering::Acquire)
             .saturating_add(self.external_active.load(Ordering::Acquire))
+            .saturating_add(super::acp::acp_active_process_count())
     }
 
     /// Evicts LRU idle workers synchronously so `total_active + additional_spawns + idle <= max_concurrent_agy`.
@@ -1027,7 +1163,7 @@ impl PersistentWorkerPool {
         mut worker: PersistentWorker,
         mut active_guard: Option<ActivePersistentGuard>,
     ) {
-        let idle_timeout_secs = effective_idle_timeout_secs();
+        let idle_timeout_secs = effective_idle_timeout_secs().await;
         if idle_timeout_secs == 0 || !worker.is_alive() {
             worker.close_gracefully().await;
             drop(active_guard.take());
@@ -1218,16 +1354,24 @@ pub async fn is_pooled_worker_pid(pid: u32) -> bool {
     guard.iter().any(|entry| entry.worker.pid == Some(pid))
 }
 
-/// Synchronously evicts LRU idle persistent workers to guarantee room for 1 additional `agy` spawn
-/// within `max_concurrent_agy`.
-pub async fn evict_idle_for_budget() {
+/// Evicts only LRU idle persistent workers to guarantee room for 1 additional `agy` spawn.
+pub(crate) async fn evict_idle_persistent_for_budget() {
     if let Some(pool) = PERSISTENT_POOL.get() {
         pool.evict_idle_to_fit(1).await;
     }
 }
 
-/// Cleanly closes every idle persistent worker during daemon shutdown.
+/// Synchronously evicts LRU idle persistent workers (and any idle ACP connection) to guarantee
+/// room for 1 additional `agy` spawn within `max_concurrent_agy`.
+pub async fn evict_idle_for_budget() {
+    evict_idle_persistent_for_budget().await;
+    super::acp::evict_idle_acp_for_budget().await;
+}
+
+/// Cleanly closes every idle persistent worker and cancels active detached drainers during
+/// daemon shutdown.
 pub async fn shutdown_persistent_pool() {
+    cancel_all_detached_drainers();
     if let Some(pool) = PERSISTENT_POOL.get() {
         pool.shutdown_all().await;
     }
@@ -1252,17 +1396,21 @@ fn spawn_detached_persistent_drainer(
     mut worker: PersistentWorker,
     mut parser_state: StreamParserState,
     stream_tx: mpsc::Sender<StreamEvent>,
+    idle_timeout: Duration,
     remaining_timeout: Duration,
     active_guard: Option<ActivePersistentGuard>,
 ) {
     // Register synchronously BEFORE returning `detached: true` so the caller's
     // `attach_detached_permit(chat_id, permit)` reliably binds to this drainer task.
-    let detached_guard = DetachedDrainerGuard::register(chat_id);
+    let (detached_guard, drainer_cancel) = DetachedDrainerGuard::register(chat_id);
     // Drop stdin immediately so agy finishes in-flight background follow-ups and auto-exits rc=0.
     drop(worker.stdin.take());
     tokio::spawn(async move {
         let _detached_guard = detached_guard;
         let _active_guard = active_guard;
+        let tracker = ActivityTracker::new();
+        worker.stderr_state.reset_for_turn(tracker.clone());
+
         let mut stream_tx_opt = Some(stream_tx);
         let (_, flushed) = parser_state.apply_decision(DetachDecision::Detached);
         if !flushed.is_empty() {
@@ -1270,16 +1418,68 @@ fn spawn_detached_persistent_drainer(
         }
 
         let deadline = tokio::time::Instant::now() + remaining_timeout;
+        let probe_interval = Duration::from_secs(2);
+        let mut probe_ticker =
+            tokio::time::interval_at(tokio::time::Instant::now() + probe_interval, probe_interval);
+        probe_ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+        let mut watchdog = WatchdogState::new();
+
         let mut out_events: Vec<StreamEvent> = Vec::with_capacity(8);
         let mut out_signals: Vec<TurnSignal> = Vec::with_capacity(2);
-        let mut timed_out = false;
+        let mut kill_reason: Option<&'static str> = None;
 
         loop {
             let read_res = tokio::select! {
                 biased;
-                () = tokio::time::sleep_until(deadline) => {
-                    timed_out = true;
+                () = drainer_cancel.cancelled() => {
+                    kill_reason = Some("daemon_shutdown");
                     break;
+                }
+                () = async {
+                    match stream_tx_opt.as_ref() {
+                        Some(tx) => tx.closed().await,
+                        None => std::future::pending().await,
+                    }
+                }, if stream_tx_opt.is_some() => {
+                    kill_reason = Some("consumer_closed");
+                    break;
+                }
+                () = tokio::time::sleep_until(deadline) => {
+                    kill_reason = Some("remaining_timeout");
+                    break;
+                }
+                _ = probe_ticker.tick() => {
+                    let probe_kind = watchdog.plan_probe(&tracker, idle_timeout, Instant::now());
+                    if probe_kind == WatchdogProbeKind::None {
+                        continue;
+                    }
+                    let Some(pid) = worker.pid else {
+                        if probe_kind == WatchdogProbeKind::FullIdleCheck {
+                            kill_reason = Some("watchdog_frozen");
+                            break;
+                        }
+                        continue;
+                    };
+                    if let Ok(inspection) =
+                        tokio::task::spawn_blocking(move || inspect_process_tree(pid)).await
+                        && let Some(reason) =
+                            watchdog.evaluate_inspection(probe_kind, inspection, &tracker, pid)
+                    {
+                        warn!(
+                            pid,
+                            reason = ?reason,
+                            "detached persistent agy watchdog triggered; killing process group"
+                        );
+                        let (err_event, _) = format_timeout_messages(reason);
+                        send_stream_events(
+                            &mut stream_tx_opt,
+                            std::iter::once(StreamEvent::Error(err_event)),
+                        )
+                        .await;
+                        kill_reason = Some("watchdog_timeout");
+                        break;
+                    }
+                    continue;
                 }
                 res = worker.stdout_reader.read_until(b'\n', &mut worker.line_buf) => res,
             };
@@ -1298,6 +1498,7 @@ fn spawn_detached_persistent_drainer(
                 }
             };
 
+            tracker.record_activity();
             {
                 let line = String::from_utf8_lossy(&worker.line_buf);
                 parser_state.process_line(
@@ -1320,16 +1521,20 @@ fn spawn_detached_persistent_drainer(
             }
         }
 
+        worker.stderr_state.detach_tracker();
         let (eof_event, _) = parser_state.finish_eof();
-        if let Some(ev) = eof_event {
+        if kill_reason.is_none()
+            && let Some(ev) = eof_event
+        {
             send_stream_events(&mut stream_tx_opt, std::iter::once(ev)).await;
         }
         drop(stream_tx_opt);
 
-        if timed_out {
+        if let Some(reason) = kill_reason {
             warn!(
                 pid = ?worker.pid,
-                "detached persistent agy exceeded remaining execution timeout; killing process group"
+                reason,
+                "terminating detached persistent agy process group"
             );
             worker.kill_immediately().await;
         } else {
@@ -1428,8 +1633,9 @@ async fn execute_turn_on_worker(
         ));
     }
 
-    if !is_warm
-        && let Some(pid) = worker.pid
+    // Publish worker PID immediately after stdin write succeeds for BOTH warm and cold workers
+    // so `/cancel` always has the live PID during long silent reasoning or tool calls.
+    if let Some(pid) = worker.pid
         && let Some(tx) = pid_tx.take()
     {
         let _ = tx.send(pid);
@@ -1822,6 +2028,7 @@ async fn execute_turn_on_worker(
                 worker,
                 parser_state,
                 tx,
+                idle_timeout,
                 remaining_timeout,
                 active_guard.take(),
             );
@@ -1980,9 +2187,11 @@ fn error_result(
     }
 }
 
-/// Errors from persistent startup that allow transparent fallback to one-shot `Print`.
+/// Errors from persistent startup that distinguish transient spawn failures (eligible for one-shot
+/// `Print` fallback) from deterministic auth/eligibility/invalid-model failures.
 pub(crate) enum PersistentRunError {
     SpawnOrInitFailed(anyhow::Error),
+    DeterministicInitError(String),
 }
 
 /// Executes a prompt turn against the persistent `stream-json` worker pool.
@@ -1990,10 +2199,12 @@ pub(crate) enum PersistentRunError {
 /// - Reuses an idle worker when `(chat_id, conversation_id, launch_profile)` matches.
 /// - Enforces `active + idle <= max_concurrent_agy` before any fresh spawn.
 /// - If a warm worker fails before producing output, transparently retries ONCE with a fresh spawn.
-/// - If `agy` reports `conversation "<id>" not found`, clears the stale conversation ID and retries
-///   ONCE as a fresh conversation (`result.conversation_reset = true`).
+/// - If `agy` reports `conversation "<id>" not found`, clears the stale conversation ID, restores
+///   `retry_system_prompt` when `params.system_prompt` was deduplicated, and retries ONCE as a
+///   fresh conversation (`result.conversation_reset = true`).
 pub(crate) async fn run_prompt_persistent(
     params: &ExecutionParams<'_>,
+    retry_system_prompt: Option<&str>,
     stream_tx: mpsc::Sender<StreamEvent>,
     pid_tx: &mut Option<oneshot::Sender<u32>>,
     idle_timeout_secs: u64,
@@ -2013,7 +2224,7 @@ pub(crate) async fn run_prompt_persistent(
     let pool = PersistentWorkerPool::global();
     let mut effective_params = params.clone();
     let mut conversation_reset = false;
-    let (effective_prompt, sys_prompt_injected) =
+    let (mut effective_prompt, mut sys_prompt_injected) =
         format_effective_prompt_with_flag(params.prompt, params.system_prompt);
 
     loop {
@@ -2057,7 +2268,10 @@ pub(crate) async fn run_prompt_persistent(
             match Box::pin(execute_turn_on_worker(worker, warm_opts)).await {
                 TurnRunOutcome::Completed { mut result, worker } => {
                     result.conversation_reset = conversation_reset;
-                    let worker_rss_kib = worker.pid.and_then(read_process_rss_kib);
+                    let worker_rss_kib = match worker.pid {
+                        Some(pid) => read_process_rss_kib(pid).await,
+                        None => None,
+                    };
                     info!(
                         chat_id = effective_params.chat_id,
                         pid = ?worker.pid,
@@ -2079,7 +2293,10 @@ pub(crate) async fn run_prompt_persistent(
                 }
                 TurnRunOutcome::Terminal(mut result) => {
                     result.conversation_reset = conversation_reset;
-                    let worker_rss_kib = worker_pid.and_then(read_process_rss_kib);
+                    let worker_rss_kib = match worker_pid {
+                        Some(pid) => read_process_rss_kib(pid).await,
+                        None => None,
+                    };
                     info!(
                         chat_id = effective_params.chat_id,
                         pid = ?worker_pid,
@@ -2107,6 +2324,17 @@ pub(crate) async fn run_prompt_persistent(
                     );
                     effective_params.conversation_id = None;
                     effective_params.is_first_turn = true;
+                    if effective_params.system_prompt.trim().is_empty()
+                        && let Some(fb) = retry_system_prompt
+                    {
+                        effective_params.system_prompt = fb;
+                        let (rebuilt, injected) = format_effective_prompt_with_flag(
+                            effective_params.prompt,
+                            effective_params.system_prompt,
+                        );
+                        effective_prompt = rebuilt;
+                        sys_prompt_injected = injected;
+                    }
                     conversation_reset = true;
                     continue;
                 }
@@ -2140,7 +2368,8 @@ pub(crate) async fn run_prompt_persistent(
                 ));
             }
             Err(WorkerSpawnFailure::Failed(err)) => {
-                if can_retry_stale_conv && is_conversation_not_found_error(&format!("{err:#}")) {
+                let raw_err = format!("{err:#}");
+                if can_retry_stale_conv && is_conversation_not_found_error(&raw_err) {
                     warn!(
                         chat_id = effective_params.chat_id,
                         stale_conv_id = ?effective_params.conversation_id,
@@ -2149,10 +2378,27 @@ pub(crate) async fn run_prompt_persistent(
                     );
                     effective_params.conversation_id = None;
                     effective_params.is_first_turn = true;
+                    if effective_params.system_prompt.trim().is_empty()
+                        && let Some(fb) = retry_system_prompt
+                    {
+                        effective_params.system_prompt = fb;
+                        let (rebuilt, injected) = format_effective_prompt_with_flag(
+                            effective_params.prompt,
+                            effective_params.system_prompt,
+                        );
+                        effective_prompt = rebuilt;
+                        sys_prompt_injected = injected;
+                    }
                     conversation_reset = true;
                     continue;
                 }
-                return Err(PersistentRunError::SpawnOrInitFailed(err));
+                let sanitized = redact_oauth_urls(&raw_err).into_owned();
+                if is_deterministic_init_error(&raw_err) {
+                    return Err(PersistentRunError::DeterministicInitError(sanitized));
+                }
+                return Err(PersistentRunError::SpawnOrInitFailed(anyhow::anyhow!(
+                    "{sanitized}"
+                )));
             }
         };
         let cold_spawn_ms = u64::try_from(spawn_start.elapsed().as_millis()).unwrap_or(u64::MAX);
@@ -2174,7 +2420,10 @@ pub(crate) async fn run_prompt_persistent(
         match Box::pin(execute_turn_on_worker(fresh_worker, fresh_opts)).await {
             TurnRunOutcome::Completed { mut result, worker } => {
                 result.conversation_reset = conversation_reset;
-                let worker_rss_kib = worker.pid.and_then(read_process_rss_kib);
+                let worker_rss_kib = match worker.pid {
+                    Some(pid) => read_process_rss_kib(pid).await,
+                    None => None,
+                };
                 info!(
                     chat_id = effective_params.chat_id,
                     pid = ?worker.pid,
@@ -2196,7 +2445,10 @@ pub(crate) async fn run_prompt_persistent(
             }
             TurnRunOutcome::Terminal(mut result) => {
                 result.conversation_reset = conversation_reset;
-                let worker_rss_kib = worker_pid.and_then(read_process_rss_kib);
+                let worker_rss_kib = match worker_pid {
+                    Some(pid) => read_process_rss_kib(pid).await,
+                    None => None,
+                };
                 info!(
                     chat_id = effective_params.chat_id,
                     pid = ?worker_pid,
@@ -2220,6 +2472,17 @@ pub(crate) async fn run_prompt_persistent(
                 );
                 effective_params.conversation_id = None;
                 effective_params.is_first_turn = true;
+                if effective_params.system_prompt.trim().is_empty()
+                    && let Some(fb) = retry_system_prompt
+                {
+                    effective_params.system_prompt = fb;
+                    let (rebuilt, injected) = format_effective_prompt_with_flag(
+                        effective_params.prompt,
+                        effective_params.system_prompt,
+                    );
+                    effective_prompt = rebuilt;
+                    sys_prompt_injected = injected;
+                }
                 conversation_reset = true;
             }
         }
@@ -2304,6 +2567,7 @@ mod tests {
                 .any(|w| w == ["--output-format", "stream-json"])
         );
         assert!(args.windows(2).any(|w| w == ["--conversation", "conv-1"]));
+        assert!(args.contains(&"--no-server".to_string()));
         assert!(args.contains(&"--settings".to_string()));
         assert!(args.contains(&"--disable-slash-commands".to_string()));
         assert!(envs.iter().any(|(k, v)| {
@@ -2514,8 +2778,9 @@ printf '{"event":"result","result":{"conversation_id":"conv-stale","status":"ERR
         .ok()
         .expect("worker initializes");
 
+        let expected_pid = worker.pid;
         let (tx, mut rx) = mpsc::channel(8);
-        let (ptx, _prx) = oneshot::channel();
+        let (ptx, mut prx) = oneshot::channel();
         let mut pid_tx = Some(ptx);
         let mut guard = None;
         let outcome = execute_turn_on_worker(
@@ -2536,9 +2801,10 @@ printf '{"event":"result","result":{"conversation_id":"conv-stale","status":"ERR
         )
         .await;
         assert!(matches!(outcome, TurnRunOutcome::WarmFailedBeforeOutput(_)));
-        assert!(
-            pid_tx.is_some(),
-            "pid_tx must remain available for the fresh retry spawn"
+        assert_eq!(
+            prx.try_recv().ok(),
+            expected_pid,
+            "warm worker PID must be published immediately on reuse for /cancel visibility"
         );
         assert!(
             rx.try_recv().is_err(),
@@ -2642,6 +2908,27 @@ sleep 30
         let proc_status = "Name:\tagy\nVmSize:\t1200000 kB\nVmRSS:\t  268432 kB\nThreads:\t12\n";
         assert_eq!(parse_proc_status_vm_rss_kib(proc_status), Some(268_432));
         assert_eq!(parse_proc_status_vm_rss_kib("Name:\tagy\n"), None);
+
+        assert_eq!(
+            parse_cgroup_v2_rel_path("0::/system.slice/agygram.service\n").as_deref(),
+            Some("system.slice/agygram.service")
+        );
+        assert_eq!(parse_cgroup_v2_rel_path("0::/\n").as_deref(), Some(""));
+        assert_eq!(parse_cgroup_v2_rel_path("1:name=systemd:/foo\n"), None);
+
+        assert!(is_deterministic_init_error(
+            "Eligibility check failed: visit https://accounts.google.com/v3/signin/continue?token=abc"
+        ));
+        assert!(is_deterministic_init_error(
+            "invalid model selection (--model \"\" --effort \"none\"): gemini-4-neon has no \"none\" effort"
+        ));
+        assert!(!is_deterministic_init_error("transient EPIPE on stdout"));
+
+        let redacted = redact_oauth_urls(
+            "Eligibility check failed: https://accounts.google.com/v3/signin/continue?sarp=1&dsh=secret123 please re-auth",
+        );
+        assert!(redacted.contains("https://accounts.google.com/v3/signin/continue?[REDACTED]"));
+        assert!(!redacted.contains("secret123"));
     }
 
     #[tokio::test]
@@ -2657,12 +2944,16 @@ sleep 30
         assert!(!has_active_detached_drainer(chat_id));
 
         // Active drainer registered -> permit stays held until DetachedDrainerGuard drops.
-        let drainer_guard = DetachedDrainerGuard::register(chat_id);
+        let (drainer_guard, drainer_cancel) = DetachedDrainerGuard::register(chat_id);
         assert!(has_active_detached_drainer(chat_id));
+        assert!(!drainer_cancel.is_cancelled());
         let p1 = Arc::clone(&sem).acquire_owned().await.unwrap();
         assert_eq!(sem.available_permits(), 1);
         attach_detached_permit(chat_id, p1);
         assert_eq!(sem.available_permits(), 1);
+
+        cancel_all_detached_drainers();
+        assert!(drainer_cancel.is_cancelled());
 
         drop(drainer_guard);
         assert!(!has_active_detached_drainer(chat_id));

@@ -18,20 +18,23 @@ use tokio::sync::Mutex as AsyncMutex;
 /// Built-in fallback `(id, display_label)` pairs aligned with live Antigravity CLI models.
 /// Runtime discovery from `agy models` dynamically merges new models into [`MODEL_REGISTRY`].
 pub const SUPPORTED_MODELS: &[(&str, &str)] = &[
-    ("gemini-4-neon-xhigh", "Gemini 4 Neon (XHigh)"),
-    ("gemini-4-neon-high", "Gemini 4 Neon (High)"),
-    ("gemini-4-neon-medium", "Gemini 4 Neon (Medium)"),
-    ("gemini-4-neon-low", "Gemini 4 Neon (Low)"),
-    ("gemini-4-hydrogen-xhigh", "Gemini 4 Hydrogen (XHigh)"),
-    ("gemini-4-hydrogen-high", "Gemini 4 Hydrogen (High)"),
-    ("gemini-4-hydrogen-medium", "Gemini 4 Hydrogen (Medium)"),
-    ("gemini-4-hydrogen-low", "Gemini 4 Hydrogen (Low)"),
-    ("gemini-4-carbon-high", "Gemini 4 Carbon (High)"),
-    ("gemini-4-carbon-medium", "Gemini 4 Carbon (Medium)"),
-    ("gemini-4-carbon-low", "Gemini 4 Carbon (Low)"),
+    ("gemini-4-neon-xhigh", "Gemini Neon (XHigh)"),
+    ("gemini-4-neon-high", "Gemini Neon (High)"),
+    ("gemini-4-neon-medium", "Gemini Neon (Medium)"),
+    ("gemini-4-neon-low", "Gemini Neon (Low)"),
+    ("gemini-4-hydrogen-xhigh", "Gemini Hydrogen (XHigh)"),
+    ("gemini-4-hydrogen-high", "Gemini Hydrogen (High)"),
+    ("gemini-4-hydrogen-medium", "Gemini Hydrogen (Medium)"),
+    ("gemini-4-hydrogen-low", "Gemini Hydrogen (Low)"),
+    ("gemini-4-carbon-high", "Gemini Carbon (High)"),
+    ("gemini-4-carbon-medium", "Gemini Carbon (Medium)"),
+    ("gemini-4-carbon-low", "Gemini Carbon (Low)"),
+    ("gemini-helium-xhigh", "Gemini Helium (XHigh)"),
+    ("gemini-helium-high", "Gemini Helium (High)"),
+    ("gemini-helium-medium", "Gemini Helium (Medium)"),
+    ("gemini-helium-low", "Gemini Helium (Low)"),
     ("gemini-pro-orchestrator-neon", "Orchestrator (Neon)"),
     ("gemini-pro-orchestrator", "Orchestrator (Carbon)"),
-    ("gemini-pro-orchestrator-argon", "Orchestrator (Argon)"),
     ("claude-opus-5-5-high", "Claude Opus 5.5 (High)"),
     ("claude-opus-5-5-medium", "Claude Opus 5.5 (Medium)"),
     ("claude-opus-5-5-low", "Claude Opus 5.5 (Low)"),
@@ -41,7 +44,7 @@ pub const SUPPORTED_MODELS: &[(&str, &str)] = &[
 ];
 
 /// Human-readable description of the CLI's default model when `session.model` is empty.
-pub const SYSTEM_DEFAULT_MODEL_LABEL: &str = "系统默认 (Gemini 4 Neon)";
+pub const SYSTEM_DEFAULT_MODEL_LABEL: &str = "系统默认 (Gemini Neon)";
 
 const MODEL_REFRESH_TTL: Duration = Duration::from_secs(1800);
 const MODEL_HINT_REFRESH_COOLDOWN: Duration = Duration::from_secs(300);
@@ -414,7 +417,7 @@ fn classify_family(id: &str, label: &str) -> (String, String, &'static str, Quot
     if lower.starts_with("gemini-4-neon") {
         return (
             "neon".to_string(),
-            "Gemini 4 Neon".to_string(),
+            "Gemini Neon".to_string(),
             "🌟",
             QuotaPool::Gemini,
         );
@@ -422,7 +425,7 @@ fn classify_family(id: &str, label: &str) -> (String, String, &'static str, Quot
     if lower.starts_with("gemini-4-hydrogen") {
         return (
             "h2".to_string(),
-            "Gemini 4 Hydrogen".to_string(),
+            "Gemini Hydrogen".to_string(),
             "💎",
             QuotaPool::Gemini,
         );
@@ -430,8 +433,16 @@ fn classify_family(id: &str, label: &str) -> (String, String, &'static str, Quot
     if lower.starts_with("gemini-4-carbon") {
         return (
             "carbon".to_string(),
-            "Gemini 4 Carbon".to_string(),
+            "Gemini Carbon".to_string(),
             "🔷",
+            QuotaPool::Gemini,
+        );
+    }
+    if lower.starts_with("gemini-helium") {
+        return (
+            "helium".to_string(),
+            "Gemini Helium".to_string(),
+            "⚡",
             QuotaPool::Gemini,
         );
     }
@@ -500,12 +511,13 @@ fn family_sort_rank(slug: &str) -> (u8, &str) {
         "neon" => (0, slug),
         "h2" => (1, slug),
         "carbon" => (2, slug),
-        "argon" => (3, slug),
-        "flash" => (4, slug),
-        "orch" => (5, slug),
-        "claude" => (6, slug),
-        "gpt" => (7, slug),
-        _ => (8, slug),
+        "helium" => (3, slug),
+        "argon" => (4, slug),
+        "flash" => (5, slug),
+        "orch" => (6, slug),
+        "claude" => (7, slug),
+        "gpt" => (8, slug),
+        _ => (9, slug),
     }
 }
 
@@ -1028,26 +1040,12 @@ pub fn resolve_model_input(input: &str) -> Option<String> {
         .map(|e| e.id.clone())
 }
 
-/// Returns `true` if `model` is empty (system default), in [`SUPPORTED_MODELS`], a legacy
-/// compatible canonical ID, or in the live runtime registry.
+/// Returns `true` if `model` is empty (system default), in [`SUPPORTED_MODELS`], or in the live
+/// runtime registry discovered from `agy models`.
 #[inline]
 #[must_use]
 pub fn is_valid_model(model: &str) -> bool {
-    if model.is_empty()
-        || SUPPORTED_MODELS.iter().any(|(id, _)| *id == model)
-        || matches!(
-            model,
-            "gemini-4-argon-high"
-                | "gemini-4-argon-medium"
-                | "gemini-4-argon-low"
-                | "gemini-3.8-flash-high"
-                | "gemini-3.8-flash-medium"
-                | "gemini-3.8-flash-low"
-                | "claude-opus-4-6-thinking"
-                | "claude-sonnet-4-6"
-                | "gpt-oss-120b-medium"
-        )
-    {
+    if model.is_empty() || SUPPORTED_MODELS.iter().any(|(id, _)| *id == model) {
         return true;
     }
     match registry().read() {
@@ -1087,16 +1085,16 @@ fn normalize_model_name_in(input: &str, catalog: &ModelCatalog) -> Cow<'static, 
     let trimmed = input.trim();
     let lower = trimmed.to_ascii_lowercase();
     match lower.as_str() {
-        // Gemini 4 Neon
+        // Gemini Neon
         "gemini-4-neon-xhigh" | "neon-xhigh" => Cow::Borrowed("gemini-4-neon-xhigh"),
-        "gemini-4-neon-high" | "gemini-4-neon" | "neon" | "neon-high" => {
+        "gemini-4-neon-high" | "gemini-4-neon" | "neon" | "neon-high" | "high" => {
             Cow::Borrowed("gemini-4-neon-high")
         }
-        "gemini-4-neon-medium" | "neon-med" | "neon-medium" => {
+        "gemini-4-neon-medium" | "neon-med" | "neon-medium" | "medium" | "med" => {
             Cow::Borrowed("gemini-4-neon-medium")
         }
-        "gemini-4-neon-low" | "neon-low" => Cow::Borrowed("gemini-4-neon-low"),
-        // Gemini 4 Hydrogen
+        "gemini-4-neon-low" | "neon-low" | "low" => Cow::Borrowed("gemini-4-neon-low"),
+        // Gemini Hydrogen
         "gemini-4-hydrogen-xhigh" | "hydrogen-xhigh" | "h2-xhigh" => {
             Cow::Borrowed("gemini-4-hydrogen-xhigh")
         }
@@ -1114,28 +1112,51 @@ fn normalize_model_name_in(input: &str, catalog: &ModelCatalog) -> Cow<'static, 
         "gemini-4-hydrogen-low" | "hydrogen-low" | "h2-low" => {
             Cow::Borrowed("gemini-4-hydrogen-low")
         }
-        // Gemini 4 Carbon
-        "gemini-4-carbon-high" | "carbon-high" => Cow::Borrowed("gemini-4-carbon-high"),
+        // Gemini Carbon (and legacy Argon shorthands mapped to live Carbon)
+        "gemini-4-carbon-high" | "carbon-high" | "argon-high" | "4-high" | "argon4-high" => {
+            Cow::Borrowed("gemini-4-carbon-high")
+        }
         "gemini-4-carbon-medium"
         | "gemini-4-carbon"
         | "carbon"
         | "carbon-med"
-        | "carbon-medium" => Cow::Borrowed("gemini-4-carbon-medium"),
-        "gemini-4-carbon-low" | "carbon-low" => Cow::Borrowed("gemini-4-carbon-low"),
-        // Gemini 4 Argon
-        "gemini-4-argon-high" | "argon-high" | "4-high" | "argon4-high" => {
-            Cow::Borrowed("gemini-4-argon-high")
-        }
-        "gemini-4-argon-medium"
-        | "gemini-4-argon"
+        | "carbon-medium"
         | "argon"
         | "gemini-4"
         | "argon-med"
         | "argon-medium"
         | "4-med"
-        | "4-medium" => Cow::Borrowed("gemini-4-argon-medium"),
-        "gemini-4-argon-low" | "argon-low" | "4-low" | "argon4-low" => {
-            Cow::Borrowed("gemini-4-argon-low")
+        | "4-medium" => Cow::Borrowed("gemini-4-carbon-medium"),
+        "gemini-4-carbon-low" | "carbon-low" | "argon-low" | "4-low" | "argon4-low" => {
+            Cow::Borrowed("gemini-4-carbon-low")
+        }
+        // Gemini Helium (and legacy Flash shorthands mapped to live Helium)
+        "gemini-helium-xhigh" | "helium-xhigh" | "he-xhigh" => {
+            Cow::Borrowed("gemini-helium-xhigh")
+        }
+        "gemini-helium-high"
+        | "gemini-helium"
+        | "helium"
+        | "he"
+        | "helium-high"
+        | "he-high"
+        | "flash"
+        | "flash-high"
+        | "3.8"
+        | "3.8-flash"
+        | "gemini-3.8"
+        | "3.8-high" => Cow::Borrowed("gemini-helium-high"),
+        "gemini-helium-medium"
+        | "helium-med"
+        | "helium-medium"
+        | "he-med"
+        | "he-medium"
+        | "flash-med"
+        | "flash-medium"
+        | "3.8-med"
+        | "3.8-medium" => Cow::Borrowed("gemini-helium-medium"),
+        "gemini-helium-low" | "helium-low" | "he-low" | "flash-low" | "3.8-low" => {
+            Cow::Borrowed("gemini-helium-low")
         }
         // Orchestrator
         "gemini-pro-orchestrator-neon" | "orch-neon" | "orchestrator-neon" => {
@@ -1145,22 +1166,9 @@ fn normalize_model_name_in(input: &str, catalog: &ModelCatalog) -> Cow<'static, 
         | "orchestrator"
         | "orch"
         | "orch-carbon"
-        | "orchestrator-carbon" => Cow::Borrowed("gemini-pro-orchestrator"),
-        "gemini-pro-orchestrator-argon" | "orch-argon" | "orchestrator-argon" => {
-            Cow::Borrowed("gemini-pro-orchestrator-argon")
-        }
-        // Gemini 3.8 Flash
-        "gemini-3.8-flash-high"
-        | "3.8"
-        | "flash"
-        | "3.8-flash"
-        | "gemini-3.8"
-        | "3.8-high"
-        | "high" => Cow::Borrowed("gemini-3.8-flash-high"),
-        "gemini-3.8-flash-medium" | "3.8-med" | "3.8-medium" | "medium" | "med" => {
-            Cow::Borrowed("gemini-3.8-flash-medium")
-        }
-        "gemini-3.8-flash-low" | "3.8-low" | "low" => Cow::Borrowed("gemini-3.8-flash-low"),
+        | "orchestrator-carbon"
+        | "orch-argon"
+        | "orchestrator-argon" => Cow::Borrowed("gemini-pro-orchestrator"),
         // Claude 5.5 explicit IDs & aliases (preserved intact for 11/30 cutover; never downgraded to 4.6)
         "claude-opus-5-5-high" | "opus-5.5" | "opus-5" => Cow::Borrowed("claude-opus-5-5-high"),
         "claude-opus-5-5-medium" => Cow::Borrowed("claude-opus-5-5-medium"),
@@ -1266,15 +1274,24 @@ pub fn supports_effort_flag(model: &str) -> bool {
 
 /// Computes the exact `--effort` flag value to pass to `agy`, or `None` when `--effort` must be omitted.
 ///
-/// When `model` is empty (CLI default `Gemini 4 Neon`), `low | medium | high | xhigh` are
-/// natively supported and only `"max"` is clamped down to `"xhigh"`.
+/// When `model` is empty (CLI default `Gemini Neon`), `low | medium | high | xhigh` are
+/// natively supported; `"max"` is clamped down to `"xhigh"`, and `"none"` is clamped to `"low"`
+/// when `model` is empty or has no registered `-none` variant (live `agy 1.6.4` rejects `--effort none`).
 #[must_use]
 pub fn effective_cli_effort<'a>(model: &str, effort: &'a str) -> Option<&'a str> {
     let eff = effort.trim();
     if eff.is_empty() || !supports_effort_flag(model) {
         return None;
     }
-    if model.trim().is_empty() && eff.eq_ignore_ascii_case("max") {
+    let trimmed_model = model.trim();
+    if eff.eq_ignore_ascii_case("none") {
+        let has_none_variant =
+            !trimmed_model.is_empty() && is_valid_model(&format!("{trimmed_model}-none"));
+        if !has_none_variant {
+            return Some("low");
+        }
+    }
+    if trimmed_model.is_empty() && eff.eq_ignore_ascii_case("max") {
         return Some("xhigh");
     }
     Some(eff)
@@ -1537,20 +1554,32 @@ mod tests {
             "gemini-pro-orchestrator-neon"
         );
 
+        // Gemini Helium & legacy Flash/Argon/tier aliases map to live 1.6.4 models.
+        assert_eq!(normalize_model_name("helium"), "gemini-helium-high");
+        assert_eq!(normalize_model_name("he"), "gemini-helium-high");
+        assert_eq!(normalize_model_name("he-xhigh"), "gemini-helium-xhigh");
+        assert_eq!(normalize_model_name("helium-med"), "gemini-helium-medium");
+        assert_eq!(normalize_model_name("he-low"), "gemini-helium-low");
+        assert_eq!(normalize_model_name("flash"), "gemini-helium-high");
+        assert_eq!(normalize_model_name("high"), "gemini-4-neon-high");
+        assert_eq!(normalize_model_name("medium"), "gemini-4-neon-medium");
+        assert_eq!(normalize_model_name("low"), "gemini-4-neon-low");
+
         assert_eq!(normalize_model_name("carbon"), "gemini-4-carbon-medium");
         assert_eq!(normalize_model_name("h2-xhigh"), "gemini-4-hydrogen-xhigh");
         assert_eq!(normalize_model_name("orch"), "gemini-pro-orchestrator");
         assert_eq!(
             normalize_model_name("orch-argon"),
-            "gemini-pro-orchestrator-argon"
+            "gemini-pro-orchestrator"
         );
-        assert_eq!(normalize_model_name("flash"), "gemini-3.8-flash-high");
         assert_eq!(normalize_model_name("default"), "");
         assert!(is_valid_model(""));
         assert!(is_valid_model("gemini-4-neon-xhigh"));
+        assert!(is_valid_model("gemini-helium-high"));
         assert!(is_valid_model("gemini-pro-orchestrator-neon"));
         assert!(is_valid_model(&normalize_model_name("argon")));
-        assert!(is_valid_model("gemini-pro-orchestrator-argon"));
+        assert!(!is_valid_model("gemini-pro-orchestrator-argon"));
+        assert!(!is_valid_model("gemini-3.8-flash-high"));
         assert!(!is_valid_model("gpt-4o"));
 
         // Crucial ordering: -xhigh must match XHigh, not High!
@@ -1582,12 +1611,17 @@ mod tests {
             None
         );
         assert_eq!(effective_cli_effort("claude-sonnet-4-6", "high"), None);
-        // Default model (Gemini 4 Neon) natively supports xhigh; only max is clamped to xhigh.
+        // Default model (Gemini Neon) natively supports xhigh; max clamps to xhigh, none clamps to low.
         assert_eq!(effective_cli_effort("", "xhigh"), Some("xhigh"));
         assert_eq!(effective_cli_effort("", "max"), Some("xhigh"));
         assert_eq!(effective_cli_effort("", "high"), Some("high"));
         assert_eq!(effective_cli_effort("", "low"), Some("low"));
-        assert_eq!(effective_cli_effort("", "none"), Some("none"));
+        assert_eq!(effective_cli_effort("", "none"), Some("low"));
+        assert_eq!(effective_cli_effort("gemini-4-carbon", "none"), Some("low"));
+        assert_eq!(
+            sibling_model_for_effort("gemini-helium-high", Effort::XHigh).as_deref(),
+            Some("gemini-helium-xhigh")
+        );
         assert_eq!(
             sibling_model_for_effort("gemini-4-neon-high", Effort::XHigh).as_deref(),
             Some("gemini-4-neon-xhigh")
@@ -1632,12 +1666,12 @@ mod tests {
         assert!(tok_long.starts_with("mh:"));
         assert_eq!(decode_model_callback(&tok_long).as_deref(), Some(long_id));
 
-        let tok_orch = encode_model_callback("gemini-pro-orchestrator-argon");
+        let tok_orch = encode_model_callback("gemini-pro-orchestrator-neon");
         assert!(tok_orch.len() <= 64);
-        assert_eq!(tok_orch, "ms:gemini-pro-orchestrator-argon");
+        assert_eq!(tok_orch, "ms:gemini-pro-orchestrator-neon");
         assert_eq!(
             decode_model_callback(&tok_orch).as_deref(),
-            Some("gemini-pro-orchestrator-argon")
+            Some("gemini-pro-orchestrator-neon")
         );
 
         let tok_def = encode_model_callback("");
@@ -1712,11 +1746,49 @@ mod tests {
             .find(|e| e.id == "gemini-4-neon-high")
             .unwrap();
         assert_eq!(neon.icon, "🌟");
+        assert_eq!(neon.family_title, "Gemini Neon");
+        let helium = catalog
+            .entries
+            .iter()
+            .find(|e| e.id == "gemini-helium-high")
+            .unwrap();
+        assert_eq!(helium.family_slug, "helium");
+        assert_eq!(helium.family_title, "Gemini Helium");
+        assert_eq!(helium.icon, "⚡");
         let claude = catalog
             .entries
             .iter()
             .find(|e| e.id == "claude-sonnet-5-5-high")
             .unwrap();
         assert_eq!(claude.icon, "👑");
+    }
+
+    #[test]
+    fn quota_model_names_match_seeded_agy_1_6_4_labels_without_triggering_refresh() {
+        let mut catalog = ModelCatalog::seeded();
+        catalog.last_refreshed = Some(Instant::now());
+        let live_names = [
+            "Gemini Neon",
+            "Gemini Carbon",
+            "Gemini Hydrogen",
+            "Gemini Helium",
+            "Orchestrator (Neon)",
+            "Orchestrator (Carbon)",
+            "Claude Opus 5.5",
+            "Claude Sonnet 5.5",
+        ];
+        for name in live_names {
+            let needle = name.to_ascii_lowercase();
+            assert!(
+                catalog.entries.iter().any(|e| {
+                    e.label.to_ascii_lowercase().contains(&needle)
+                        || e.family_title.to_ascii_lowercase().contains(&needle)
+                        || e.id
+                            .to_ascii_lowercase()
+                            .contains(&needle.replace(' ', "-"))
+                }),
+                "live quota model name {name:?} should match seeded 1.6.4 catalog"
+            );
+        }
     }
 }

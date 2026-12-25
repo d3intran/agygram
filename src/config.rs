@@ -1368,9 +1368,9 @@ executor_backend = "invalid-backend"
         assert_eq!(cfg_alias.auto_compact_idle_threshold_tokens, 100_000);
         assert_eq!(
             cfg_alias.qq_default_model.as_deref(),
-            Some("gemini-3.8-flash-high")
+            Some("gemini-helium-high")
         );
-        assert_eq!(cfg_alias.effective_qq_model(), "gemini-3.8-flash-high");
+        assert_eq!(cfg_alias.effective_qq_model(), "gemini-helium-high");
         assert_eq!(cfg_alias.qq_default_effort, None);
         assert_eq!(cfg_alias.effective_qq_effort(), "high");
 

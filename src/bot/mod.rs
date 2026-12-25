@@ -27,6 +27,8 @@ const TELEGRAM_CONNECT_TIMEOUT: Duration = Duration::from_secs(10);
 const TELEGRAM_REQUEST_TIMEOUT: Duration = Duration::from_secs(45);
 const TELEGRAM_POOL_IDLE_TIMEOUT: Duration = Duration::from_secs(90);
 const TELEGRAM_TCP_KEEPALIVE: Duration = Duration::from_secs(60);
+const TELEGRAM_READY_RETRY_INITIAL: Duration = Duration::from_secs(1);
+const TELEGRAM_READY_RETRY_MAX: Duration = Duration::from_secs(30);
 
 /// Returns `true` when a leading `/` command is a known non-AI control command that may safely
 /// bypass per-chat serialization (`None` distribution key) so `/cancel`, `/status`, `/panel`,
@@ -153,6 +155,48 @@ fn build_telegram_bot(config: &Config) -> Result<Bot> {
     Ok(Bot::with_client(&config.bot_token, client))
 }
 
+async fn wait_for_telegram_ready(bot: &Bot, cancel: &CancellationToken) -> bool {
+    let mut backoff = TELEGRAM_READY_RETRY_INITIAL;
+    let mut attempt = 0u32;
+    loop {
+        if cancel.is_cancelled() {
+            return false;
+        }
+        attempt = attempt.saturating_add(1);
+        let get_me_fut = async { bot.get_me().await };
+        let res = tokio::select! {
+            biased;
+            () = cancel.cancelled() => return false,
+            res = get_me_fut => res,
+        };
+        match res {
+            Ok(me) => {
+                info!(
+                    bot_id = me.id.0,
+                    username = ?me.username,
+                    attempts = attempt,
+                    "Telegram Bot API connectivity verified (getMe succeeded)"
+                );
+                return true;
+            }
+            Err(err) => {
+                warn!(
+                    attempt,
+                    retry_secs = backoff.as_secs(),
+                    error = ?err,
+                    "Telegram getMe failed at startup; retrying with exponential backoff"
+                );
+                tokio::select! {
+                    biased;
+                    () = cancel.cancelled() => return false,
+                    () = tokio::time::sleep(backoff) => {}
+                }
+                backoff = (backoff * 2).min(TELEGRAM_READY_RETRY_MAX);
+            }
+        }
+    }
+}
+
 #[tracing::instrument(skip_all)]
 pub(crate) async fn run_bot_with_cancel(
     config: Arc<Config>,
@@ -172,6 +216,14 @@ pub(crate) async fn run_bot_with_cancel(
     }
 
     let bot = build_telegram_bot(&config)?;
+
+    // Verify Telegram API reachability with cancellable exponential backoff BEFORE entering
+    // `Dispatcher::dispatch()`, which calls `bot.get_me().await.expect(...)` internally and
+    // would otherwise panic on transient startup DNS/network outages.
+    if !wait_for_telegram_ready(&bot, &cancel).await {
+        info!("Telegram bot startup cancelled before readiness completed.");
+        return Ok(());
+    }
 
     if let Err(err) = bot.set_my_commands(Command::bot_commands()).await {
         warn!(error = ?err, "failed to set Telegram bot commands");

@@ -25,7 +25,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use std::path::{Component, Path, PathBuf};
 use std::process::Stdio;
-use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, OnceLock};
 use std::time::{Duration, Instant};
 use thiserror::Error;
@@ -38,21 +38,57 @@ use tracing::{debug, info, warn};
 const ACP_PROTOCOL_VERSION: u32 = 1;
 const ACP_HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(15);
 const ACP_SESSION_OP_TIMEOUT: Duration = Duration::from_secs(20);
+const ACP_SESSION_CLOSE_TIMEOUT: Duration = Duration::from_secs(5);
+const ACP_UPDATE_SEND_TIMEOUT: Duration = Duration::from_secs(10);
 const DEFAULT_ACP_IDLE_TIMEOUT_SECS: u64 = 300;
 const ACP_REAPER_POLL_INTERVAL: Duration = Duration::from_secs(15);
 const MAX_ACP_LINE_CAPACITY: usize = 1024 * 1024;
-const ACP_SESSION_UPDATES_CAPACITY: usize = 256;
+const ACP_SESSION_UPDATES_CAPACITY: usize = 2048;
 const ACP_STDIN_QUEUE_CAPACITY: usize = 64;
 
 static ACP_IDLE_TIMEOUT_SECS: AtomicU64 = AtomicU64::new(DEFAULT_ACP_IDLE_TIMEOUT_SECS);
+static ACP_LIVE_PROCESSES: AtomicUsize = AtomicUsize::new(0);
 static ACP_POOL: OnceLock<Arc<AcpClientPool>> = OnceLock::new();
+
+/// Number of live `agy acp --stdio` child processes currently owned by the ACP pool.
+#[must_use]
+pub(crate) fn acp_active_process_count() -> usize {
+    ACP_LIVE_PROCESSES.load(Ordering::Acquire)
+}
+
+/// Evicts any idle (`active_turns == 0`) pooled or draining ACP connection so short-lived
+/// metadata commands or persistent/print spawns stay within the host RAM budget.
+pub(crate) async fn evict_idle_acp_for_budget() {
+    let Some(pool) = ACP_POOL.get() else {
+        return;
+    };
+    let idle_primary = {
+        let mut guard = pool.conn.lock().await;
+        match guard.as_ref() {
+            Some(conn)
+                if conn.shared.active_turns.load(Ordering::Acquire) == 0 || !conn.is_alive() =>
+            {
+                guard.take()
+            }
+            _ => None,
+        }
+    };
+    if let Some(conn) = idle_primary {
+        info!(
+            pid = ?conn.pid,
+            "evicting idle agy acp process to preserve RAM budget"
+        );
+        conn.shutdown().await;
+    }
+    pool.reap_finished_draining().await;
+}
 
 /// Updates the idle shutdown timeout for the persistent `agy acp --stdio` worker pool.
 pub fn configure_acp_idle_timeout(secs: u64) {
     ACP_IDLE_TIMEOUT_SECS.store(secs.max(30), Ordering::Relaxed);
 }
 
-/// Cleanly shuts down any live pooled `agy acp --stdio` worker during daemon shutdown.
+/// Cleanly shuts down any live pooled (and draining) `agy acp --stdio` workers during daemon shutdown.
 pub async fn shutdown_acp_pool() {
     let Some(pool) = ACP_POOL.get() else {
         return;
@@ -60,6 +96,14 @@ pub async fn shutdown_acp_pool() {
     let existing = pool.conn.lock().await.take();
     if let Some(conn) = existing {
         info!(pid = ?conn.pid, "shutting down pooled agy acp process");
+        conn.shutdown().await;
+    }
+    let draining: Vec<Arc<AcpConnection>> = {
+        let mut guard = pool.draining.lock().await;
+        std::mem::take(&mut *guard)
+    };
+    for conn in draining {
+        info!(pid = ?conn.pid, "shutting down draining agy acp process");
         conn.shutdown().await;
     }
 }
@@ -351,6 +395,86 @@ pub(crate) fn build_session_set_mode_request(
             "sessionId": session_id,
             "modeId": mode_id,
         })),
+    }
+}
+
+#[must_use]
+pub(crate) fn build_session_set_config_option_request(
+    id: u64,
+    session_id: &str,
+    config_id: &str,
+    value: &str,
+) -> JsonRpcRequest {
+    JsonRpcRequest {
+        jsonrpc: "2.0".to_string(),
+        id,
+        method: "session/set_config_option".to_string(),
+        params: Some(json!({
+            "sessionId": session_id,
+            "configId": config_id,
+            "value": value,
+        })),
+    }
+}
+
+#[must_use]
+pub(crate) fn build_session_close_request(id: u64, session_id: &str) -> JsonRpcRequest {
+    JsonRpcRequest {
+        jsonrpc: "2.0".to_string(),
+        id,
+        method: "session/close".to_string(),
+        params: Some(json!({
+            "sessionId": session_id,
+        })),
+    }
+}
+
+#[must_use]
+pub(crate) fn extract_supports_session_close(init_result: Option<&Value>) -> bool {
+    let Some(close_cap) = init_result
+        .and_then(|r| r.get("agentCapabilities"))
+        .and_then(|c| c.get("sessionCapabilities"))
+        .and_then(|sc| sc.get("close"))
+    else {
+        return false;
+    };
+    !close_cap.is_null() && close_cap.as_bool() != Some(false)
+}
+
+#[must_use]
+pub(crate) fn extract_advertised_modes(session_result: Option<&Value>) -> Option<Vec<String>> {
+    let res = session_result?;
+    let arr = res
+        .get("modes")
+        .and_then(|m| m.get("availableModes").or_else(|| m.get("available_modes")))
+        .and_then(Value::as_array)
+        .or_else(|| res.get("availableModes").and_then(Value::as_array))
+        .or_else(|| res.get("modes").and_then(Value::as_array))?;
+    let modes: Vec<String> = arr
+        .iter()
+        .filter_map(|item| {
+            item.as_str()
+                .or_else(|| item.get("id").and_then(Value::as_str))
+                .or_else(|| item.get("modeId").and_then(Value::as_str))
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(str::to_string)
+        })
+        .collect();
+    (!modes.is_empty()).then_some(modes)
+}
+
+#[must_use]
+pub(crate) fn should_set_acp_mode(mode: &str, advertised_modes: Option<&[String]>) -> bool {
+    let trimmed = mode.trim();
+    if trimmed.is_empty() || !crate::models::is_supported_mode(trimmed) {
+        return false;
+    }
+    match advertised_modes {
+        Some(modes) if !modes.is_empty() => modes.iter().any(|m| m.eq_ignore_ascii_case(trimmed)),
+        // Live `agy 1.6.4` rejects `mode: "auto"` with `-32602` unless OS terminal sandbox is enabled
+        // and `"auto"` is explicitly advertised in `session/new`.
+        _ => !trimmed.eq_ignore_ascii_case("auto"),
     }
 }
 
@@ -926,6 +1050,7 @@ struct AcpLaunchProfile {
     agent: String,
     sandbox: bool,
     extra_dirs: Vec<String>,
+    auto_compact_override_tokens: Option<u64>,
 }
 
 struct AcpSharedState {
@@ -965,10 +1090,26 @@ struct AcpConnection {
     stdin_tx: mpsc::Sender<String>,
     shared: Arc<AcpSharedState>,
     next_id: AtomicU64,
+    supports_session_close: AtomicBool,
+    shut_down: AtomicBool,
     child: AsyncMutex<Child>,
     reader_task: tokio::task::JoinHandle<()>,
     writer_task: tokio::task::JoinHandle<()>,
     stderr_task: tokio::task::JoinHandle<()>,
+}
+
+impl Drop for AcpConnection {
+    fn drop(&mut self) {
+        if !self.shut_down.swap(true, Ordering::AcqRel) {
+            ACP_LIVE_PROCESSES.fetch_sub(1, Ordering::AcqRel);
+            self.reader_task.abort();
+            self.writer_task.abort();
+            self.stderr_task.abort();
+            if let Some(pid) = self.pid {
+                signal_process_tree(pid, libc::SIGKILL);
+            }
+        }
+    }
 }
 
 impl AcpConnection {
@@ -977,9 +1118,10 @@ impl AcpConnection {
         reverse_handler: Arc<dyn AcpReverseRequestHandler>,
     ) -> Result<Arc<Self>> {
         let mut cmd = Command::new(get_agy_path());
-        cmd.arg("acp")
-            .arg("--stdio")
-            .arg("--dangerously-skip-permissions");
+        // Omit `--dangerously-skip-permissions` so `agy acp` routes tool approvals through
+        // `session/request_permission` and `AutoApproveReverseHandler::targets_sensitive_path`
+        // enforces sensitive-path denials.
+        cmd.arg("acp").arg("--stdio");
         if profile.sandbox {
             cmd.arg("--sandbox");
         }
@@ -988,6 +1130,9 @@ impl AcpConnection {
         }
         for dir in &profile.extra_dirs {
             cmd.arg("--add-dir").arg(dir);
+        }
+        if let Some(tokens) = profile.auto_compact_override_tokens.filter(|&v| v > 0) {
+            cmd.env("AGY_CLI_AUTO_COMPACT_OVERRIDE", tokens.to_string());
         }
         cmd.kill_on_drop(true);
         cmd.process_group(0);
@@ -998,10 +1143,20 @@ impl AcpConnection {
             .stderr(Stdio::piped());
 
         let mut child = cmd.spawn().context("failed to spawn `agy acp --stdio`")?;
+        ACP_LIVE_PROCESSES.fetch_add(1, Ordering::AcqRel);
         let pid = child.id();
-        let mut stdin = child.stdin.take().context("failed to open ACP stdin")?;
-        let stdout = child.stdout.take().context("failed to open ACP stdout")?;
-        let stderr = child.stderr.take().context("failed to open ACP stderr")?;
+        let Some(mut stdin) = child.stdin.take() else {
+            ACP_LIVE_PROCESSES.fetch_sub(1, Ordering::AcqRel);
+            anyhow::bail!("failed to open ACP stdin");
+        };
+        let Some(stdout) = child.stdout.take() else {
+            ACP_LIVE_PROCESSES.fetch_sub(1, Ordering::AcqRel);
+            anyhow::bail!("failed to open ACP stdout");
+        };
+        let Some(stderr) = child.stderr.take() else {
+            ACP_LIVE_PROCESSES.fetch_sub(1, Ordering::AcqRel);
+            anyhow::bail!("failed to open ACP stderr");
+        };
 
         let (stdin_tx, mut stdin_rx) = mpsc::channel::<String>(ACP_STDIN_QUEUE_CAPACITY);
         let shared = Arc::new(AcpSharedState::new());
@@ -1052,17 +1207,34 @@ impl AcpConnection {
                         if method == "session/update"
                             && let Some(sid) = params.get("sessionId").and_then(Value::as_str)
                         {
-                            let tx_opt =
-                                reader_shared.session_updates.lock().await.get(sid).cloned();
-                            if let Some(tx) = tx_opt
-                                && let Err(err) = tx.try_send(params)
-                            {
-                                let inner = err.into_inner();
-                                let sid = inner.get("sessionId").and_then(Value::as_str);
-                                debug!(
-                                    session_id = sid.unwrap_or(""),
-                                    "ACP session/update channel full or closed; dropping frame"
-                                );
+                            let sid_owned = sid.to_string();
+                            let tx_opt = reader_shared
+                                .session_updates
+                                .lock()
+                                .await
+                                .get(&sid_owned)
+                                .cloned();
+                            if let Some(tx) = tx_opt {
+                                match tx.try_send(params) {
+                                    Ok(()) => {}
+                                    Err(mpsc::error::TrySendError::Full(payload)) => {
+                                        match tokio::time::timeout(
+                                            ACP_UPDATE_SEND_TIMEOUT,
+                                            tx.send(payload),
+                                        )
+                                        .await
+                                        {
+                                            Ok(Ok(())) | Ok(Err(_)) => {}
+                                            Err(_) => {
+                                                warn!(
+                                                    session_id = %sid_owned,
+                                                    "ACP session/update send timed out under backpressure; dropping frame"
+                                                );
+                                            }
+                                        }
+                                    }
+                                    Err(mpsc::error::TrySendError::Closed(_)) => {}
+                                }
                             }
                         }
                     }
@@ -1113,6 +1285,8 @@ impl AcpConnection {
             stdin_tx,
             shared,
             next_id: AtomicU64::new(1),
+            supports_session_close: AtomicBool::new(false),
+            shut_down: AtomicBool::new(false),
             child: AsyncMutex::new(child),
             reader_task,
             writer_task,
@@ -1128,12 +1302,44 @@ impl AcpConnection {
                     conn.shutdown().await;
                     anyhow::bail!("ACP initialize error {}: {}", err.code, err.message);
                 }
-                info!(pid = ?conn.pid, "initialized persistent agy acp --stdio process");
+                let can_close = extract_supports_session_close(resp.result.as_ref());
+                conn.supports_session_close
+                    .store(can_close, Ordering::Release);
+                info!(
+                    pid = ?conn.pid,
+                    supports_session_close = can_close,
+                    "initialized persistent agy acp --stdio process"
+                );
                 Ok(conn)
             }
             Err(err) => {
                 conn.shutdown().await;
                 Err(err)
+            }
+        }
+    }
+
+    async fn close_session_if_supported(&self, session_id: &str) {
+        if !self.supports_session_close.load(Ordering::Acquire) || !self.is_alive() {
+            return;
+        }
+        let req = build_session_close_request(self.next_request_id(), session_id);
+        match self.call_rpc(req, ACP_SESSION_CLOSE_TIMEOUT).await {
+            Ok(resp) if resp.error.is_none() => {
+                debug!(session_id, "closed ACP session cleanly");
+            }
+            Ok(resp) => {
+                if let Some(err) = resp.error {
+                    debug!(
+                        session_id,
+                        code = err.code,
+                        message = %err.message,
+                        "ACP session/close returned error"
+                    );
+                }
+            }
+            Err(err) => {
+                debug!(session_id, error = %err, "ACP session/close failed");
             }
         }
     }
@@ -1186,20 +1392,24 @@ impl AcpConnection {
     }
 
     async fn shutdown(&self) {
-        self.reader_task.abort();
-        self.writer_task.abort();
-        self.stderr_task.abort();
-        if let Some(pid) = self.pid {
-            signal_process_tree(pid, libc::SIGKILL);
+        if !self.shut_down.swap(true, Ordering::AcqRel) {
+            ACP_LIVE_PROCESSES.fetch_sub(1, Ordering::AcqRel);
+            self.reader_task.abort();
+            self.writer_task.abort();
+            self.stderr_task.abort();
+            if let Some(pid) = self.pid {
+                signal_process_tree(pid, libc::SIGKILL);
+            }
+            let mut child = self.child.lock().await;
+            let _ = child.kill().await;
+            let _ = tokio::time::timeout(Duration::from_secs(2), child.wait()).await;
         }
-        let mut child = self.child.lock().await;
-        let _ = child.kill().await;
-        let _ = tokio::time::timeout(Duration::from_secs(2), child.wait()).await;
     }
 }
 
 struct AcpClientPool {
     conn: AsyncMutex<Option<Arc<AcpConnection>>>,
+    draining: AsyncMutex<Vec<Arc<AcpConnection>>>,
 }
 
 impl AcpClientPool {
@@ -1207,10 +1417,36 @@ impl AcpClientPool {
         Arc::clone(ACP_POOL.get_or_init(|| {
             let pool = Arc::new(Self {
                 conn: AsyncMutex::new(None),
+                draining: AsyncMutex::new(Vec::new()),
             });
             Self::spawn_idle_reaper(Arc::clone(&pool));
             pool
         }))
+    }
+
+    async fn reap_finished_draining(&self) {
+        let ready: Vec<Arc<AcpConnection>> = {
+            let mut guard = self.draining.lock().await;
+            let mut finished = Vec::new();
+            let mut idx = 0;
+            while idx < guard.len() {
+                if !guard[idx].is_alive()
+                    || guard[idx].shared.active_turns.load(Ordering::Acquire) == 0
+                {
+                    finished.push(guard.swap_remove(idx));
+                } else {
+                    idx += 1;
+                }
+            }
+            finished
+        };
+        for conn in ready {
+            info!(
+                pid = ?conn.pid,
+                "shutting down drained agy acp process after active turns completed"
+            );
+            conn.shutdown().await;
+        }
     }
 
     fn spawn_idle_reaper(pool: Arc<Self>) {
@@ -1242,6 +1478,7 @@ impl AcpClientPool {
                         );
                         conn.shutdown().await;
                     }
+                    pool.reap_finished_draining().await;
                 }
             });
         }
@@ -1257,14 +1494,21 @@ impl AcpClientPool {
                 existing.shared.touch();
                 return Ok(Arc::clone(existing));
             }
-            if existing.shared.active_turns.load(Ordering::Acquire) == 0
-                && let Some(old) = guard.take()
-            {
-                tokio::spawn(async move {
+            if let Some(old) = guard.take() {
+                if old.shared.active_turns.load(Ordering::Acquire) == 0 || !old.is_alive() {
+                    // Close the replaced idle/dead connection synchronously before spawning a new
+                    // ~300 MB `agy acp` process so RSS never spikes to 2x on low-RAM hosts.
                     old.shutdown().await;
-                });
+                } else {
+                    // Track active mismatched connection in `draining` so both the idle reaper and
+                    // `shutdown_acp_pool()` cleanly reap it as soon as in-flight turns complete.
+                    self.draining.lock().await.push(old);
+                }
             }
         }
+        // Evict idle persistent workers before spawning a new ACP process (avoiding re-entering
+        // `evict_idle_acp_for_budget` while holding `self.conn`).
+        super::persistent::evict_idle_persistent_for_budget().await;
         let handler: Arc<dyn AcpReverseRequestHandler> =
             Arc::new(AutoApproveReverseHandler::default());
         let fresh = AcpConnection::spawn_and_initialize(profile, handler)
@@ -1309,6 +1553,7 @@ async fn configure_acp_session_options(
     conn: &AcpConnection,
     session_id: &str,
     params: &ExecutionParams<'_>,
+    advertised_modes: Option<&[String]>,
 ) {
     let model = params.model.trim();
     if !model.is_empty() && crate::models::is_safe_model_id(model) {
@@ -1335,8 +1580,43 @@ async fn configure_acp_session_options(
         }
     }
 
+    if let Some(effort_arg) = crate::models::effective_cli_effort(model, params.effort)
+        && crate::models::is_supported_effort(effort_arg)
+    {
+        let req = build_session_set_config_option_request(
+            conn.next_request_id(),
+            session_id,
+            "thought_level",
+            effort_arg,
+        );
+        match conn.call_rpc(req, ACP_SESSION_OP_TIMEOUT).await {
+            Ok(resp) => match resp.error {
+                None => debug!(
+                    session_id,
+                    thought_level = effort_arg,
+                    "configured ACP session thought_level"
+                ),
+                Some(err) => debug!(
+                    session_id,
+                    thought_level = effort_arg,
+                    code = err.code,
+                    message = %err.message,
+                    "ACP session/set_config_option(thought_level) returned error; continuing"
+                ),
+            },
+            Err(err) => {
+                debug!(
+                    session_id,
+                    thought_level = effort_arg,
+                    error = %err,
+                    "ACP session/set_config_option(thought_level) failed; continuing"
+                );
+            }
+        }
+    }
+
     let mode = params.mode.trim();
-    if !mode.is_empty() && crate::models::is_supported_mode(mode) {
+    if should_set_acp_mode(mode, advertised_modes) {
         let req = build_session_set_mode_request(conn.next_request_id(), session_id, mode);
         match conn.call_rpc(req, ACP_SESSION_OP_TIMEOUT).await {
             Ok(resp) => match resp.error {
@@ -1358,13 +1638,21 @@ async fn configure_acp_session_options(
                 );
             }
         }
+    } else if !mode.is_empty() {
+        debug!(
+            session_id,
+            mode,
+            advertised = ?advertised_modes,
+            "skipping unsupported ACP session/set_mode"
+        );
     }
 }
 
 async fn open_or_resume_session(
     conn: &AcpConnection,
     params: &ExecutionParams<'_>,
-) -> std::result::Result<(String, bool), AcpError> {
+    retry_system_prompt: Option<&str>,
+) -> std::result::Result<(String, bool, bool), AcpError> {
     let cwd = if params.workspace.trim().is_empty() {
         "."
     } else {
@@ -1393,8 +1681,9 @@ async fn open_or_resume_session(
                 .and_then(|r| r.get("sessionId").and_then(Value::as_str))
                 .unwrap_or(existing_id)
                 .to_string();
-            configure_acp_session_options(conn, &sid, params).await;
-            return Ok((sid, false));
+            let advertised_modes = extract_advertised_modes(resp.result.as_ref());
+            configure_acp_session_options(conn, &sid, params, advertised_modes.as_deref()).await;
+            return Ok((sid, false, !params.system_prompt.trim().is_empty()));
         }
 
         let load_req = build_session_load_request(
@@ -1429,12 +1718,18 @@ async fn open_or_resume_session(
                 .and_then(|r| r.get("sessionId").and_then(Value::as_str))
                 .unwrap_or(existing_id)
                 .to_string();
-            configure_acp_session_options(conn, &sid, params).await;
-            return Ok((sid, false));
+            let advertised_modes = extract_advertised_modes(resp.result.as_ref());
+            configure_acp_session_options(conn, &sid, params, advertised_modes.as_deref()).await;
+            return Ok((sid, false, !params.system_prompt.trim().is_empty()));
         }
     }
 
-    let new_req = build_session_new_request(conn.next_request_id(), cwd, params.system_prompt);
+    let effective_sys_prompt = if conversation_reset && params.system_prompt.trim().is_empty() {
+        retry_system_prompt.unwrap_or("")
+    } else {
+        params.system_prompt
+    };
+    let new_req = build_session_new_request(conn.next_request_id(), cwd, effective_sys_prompt);
     let resp = conn
         .call_rpc(new_req, ACP_SESSION_OP_TIMEOUT)
         .await
@@ -1456,8 +1751,13 @@ async fn open_or_resume_session(
                 "ACP session/new response missing sessionId"
             ))
         })?;
-    configure_acp_session_options(conn, &session_id, params).await;
-    Ok((session_id, conversation_reset))
+    let advertised_modes = extract_advertised_modes(resp.result.as_ref());
+    configure_acp_session_options(conn, &session_id, params, advertised_modes.as_deref()).await;
+    Ok((
+        session_id,
+        conversation_reset,
+        !effective_sys_prompt.trim().is_empty(),
+    ))
 }
 
 async fn wait_cancelled(token: &Option<CancellationToken>) {
@@ -1471,7 +1771,9 @@ async fn wait_cancelled(token: &Option<CancellationToken>) {
 /// [`StreamEvent`] updates to `stream_tx`.
 pub(crate) async fn run_prompt_acp(
     params: &ExecutionParams<'_>,
+    retry_system_prompt: Option<&str>,
     stream_tx: mpsc::Sender<StreamEvent>,
+    pid_tx: &mut Option<oneshot::Sender<u32>>,
     idle_timeout_secs: u64,
     max_execution_secs: u64,
     turn_cancel: Option<CancellationToken>,
@@ -1502,21 +1804,28 @@ pub(crate) async fn run_prompt_acp(
         agent: params.agent.trim().to_string(),
         sandbox: params.sandbox,
         extra_dirs: resolve_extra_dirs(params.workspace, params.extra_dirs),
+        auto_compact_override_tokens: params.auto_compact_override_tokens.filter(|&v| v > 0),
     };
 
     let pool = AcpClientPool::global();
     let conn = pool.acquire(profile).await?;
     let _active_guard = ActiveTurnGuard::new(Arc::clone(&conn.shared));
+    if let Some(pid) = conn.pid
+        && let Some(tx) = pid_tx.take()
+    {
+        let _ = tx.send(pid);
+    }
 
-    let (session_id, conversation_reset) = match open_or_resume_session(&conn, params).await {
-        Ok(res) => res,
-        Err(err) => {
-            if !conn.is_alive() {
-                pool.invalidate(&conn).await;
+    let (session_id, conversation_reset, has_sys_prompt) =
+        match open_or_resume_session(&conn, params, retry_system_prompt).await {
+            Ok(res) => res,
+            Err(err) => {
+                if !conn.is_alive() {
+                    pool.invalidate(&conn).await;
+                }
+                return Err(err);
             }
-            return Err(err);
-        }
-    };
+        };
     let clean_session_id = normalize_conversation_id(Some(session_id.clone()));
 
     if let Some(ref cid) = clean_session_id {
@@ -1572,7 +1881,6 @@ pub(crate) async fn run_prompt_acp(
     let mut streamed_any_output = false;
     let mut saw_checkpoint = false;
     let mut upd_open = true;
-    let has_sys_prompt = !params.system_prompt.trim().is_empty();
 
     let final_rpc_res: std::result::Result<JsonRpcResponse, AcpError> = loop {
         let idle_deadline = last_event_at + idle_limit;
@@ -1584,6 +1892,7 @@ pub(crate) async fn run_prompt_acp(
                 let _ = conn.send_notification(&build_session_cancel_notification(&session_id)).await;
                 conn.shared.pending_requests.lock().await.remove(&prompt_id);
                 conn.shared.session_updates.lock().await.remove(&session_id);
+                conn.close_session_if_supported(&session_id).await;
                 return Ok(ExecutionResult {
                     output: String::new(),
                     conversation_id: clean_session_id,
@@ -1653,6 +1962,7 @@ pub(crate) async fn run_prompt_acp(
                 let _ = stream_tx.send(StreamEvent::Error(msg.clone())).await;
                 conn.shared.pending_requests.lock().await.remove(&prompt_id);
                 conn.shared.session_updates.lock().await.remove(&session_id);
+                conn.close_session_if_supported(&session_id).await;
                 return Ok(ExecutionResult {
                     output: msg,
                     conversation_id: clean_session_id,
@@ -1674,6 +1984,7 @@ pub(crate) async fn run_prompt_acp(
     };
 
     conn.shared.session_updates.lock().await.remove(&session_id);
+    conn.close_session_if_supported(&session_id).await;
 
     let rpc_resp = final_rpc_res?;
     if let Some(err) = rpc_resp.error {
@@ -1711,6 +2022,14 @@ pub(crate) async fn run_prompt_acp(
     }
     let elapsed = Some(start_time.elapsed().as_secs_f64());
     let succeeded = completion.status.eq_ignore_ascii_case("SUCCESS");
+    let context_tokens = completion
+        .usage
+        .as_ref()
+        .and_then(|u| {
+            let ctx = u.input_tokens.saturating_add(u.cache_read_tokens);
+            (ctx > 0).then_some(ctx)
+        })
+        .or_else(|| saw_checkpoint.then_some(0));
 
     let _ = stream_tx
         .send(StreamEvent::Result(Box::new(StreamResultData {
@@ -1718,7 +2037,7 @@ pub(crate) async fn run_prompt_acp(
             response: final_output.clone(),
             status: completion.status.clone(),
             usage: completion.usage.clone(),
-            context_tokens: None,
+            context_tokens,
             num_turns: None,
             saw_checkpoint,
             duration_seconds: elapsed,
@@ -1734,7 +2053,7 @@ pub(crate) async fn run_prompt_acp(
         usage: completion.usage,
         usage_is_cumulative: false,
         system_prompt_sent: has_sys_prompt && succeeded,
-        context_tokens: None,
+        context_tokens,
         num_turns: None,
         saw_checkpoint,
         duration_seconds: elapsed,
@@ -1815,6 +2134,53 @@ mod tests {
         assert_eq!(set_mode_val["method"], "session/set_mode");
         assert_eq!(set_mode_val["params"]["sessionId"], "sess-9");
         assert_eq!(set_mode_val["params"]["modeId"], "plan");
+
+        let set_cfg_req =
+            build_session_set_config_option_request(8, "sess-9", "thought_level", "high");
+        let set_cfg_val: Value =
+            serde_json::from_str(encode_jsonrpc_line(&set_cfg_req).unwrap().trim()).unwrap();
+        assert_eq!(set_cfg_val["method"], "session/set_config_option");
+        assert_eq!(set_cfg_val["params"]["sessionId"], "sess-9");
+        assert_eq!(set_cfg_val["params"]["configId"], "thought_level");
+        assert_eq!(set_cfg_val["params"]["value"], "high");
+
+        let close_req = build_session_close_request(9, "sess-9");
+        let close_val: Value =
+            serde_json::from_str(encode_jsonrpc_line(&close_req).unwrap().trim()).unwrap();
+        assert_eq!(close_val["method"], "session/close");
+        assert_eq!(close_val["params"]["sessionId"], "sess-9");
+    }
+
+    #[test]
+    fn advertised_modes_and_session_close_capabilities_are_parsed_safely() {
+        let init_with_close = json!({
+            "agentCapabilities": {
+                "sessionCapabilities": { "close": {} }
+            }
+        });
+        assert!(extract_supports_session_close(Some(&init_with_close)));
+        assert!(!extract_supports_session_close(Some(&json!({
+            "agentCapabilities": { "sessionCapabilities": { "close": false } }
+        }))));
+        assert!(!extract_supports_session_close(None));
+
+        let new_res = json!({
+            "sessionId": "s1",
+            "modes": {
+                "availableModes": [
+                    { "id": "default" },
+                    { "id": "accept-edits" },
+                    { "id": "plan" }
+                ]
+            }
+        });
+        let advertised = extract_advertised_modes(Some(&new_res)).expect("modes parsed");
+        assert_eq!(advertised, vec!["default", "accept-edits", "plan"]);
+        assert!(should_set_acp_mode("accept-edits", Some(&advertised)));
+        assert!(should_set_acp_mode("plan", Some(&advertised)));
+        assert!(!should_set_acp_mode("auto", Some(&advertised)));
+        assert!(!should_set_acp_mode("auto", None));
+        assert!(should_set_acp_mode("accept-edits", None));
     }
 
     #[test]

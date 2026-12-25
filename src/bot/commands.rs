@@ -22,7 +22,7 @@ use crate::models::{
     trigger_background_model_refresh_if_stale,
 };
 use crate::quota::QuotaFetcher;
-use crate::session::{ChatSession, SessionManager, resolve_user_path};
+use crate::session::{ChatSession, SessionManager, resolve_user_path_async};
 use crate::text;
 use std::borrow::Cow;
 use std::fmt::Write as _;
@@ -219,9 +219,8 @@ pub async fn command_handler(
         }
         Command::Session => handle_session_panel(&bot, msg.chat.id, &session_mgr).await?,
         Command::New | Command::Reset | Command::Clear => {
-            runtime.cancel_chat_turn(chat_id).await;
-            session_mgr.cancel_task(chat_id).await;
-            session_mgr.reset_conversation(chat_id).await;
+            runtime.cancel_chat_all(chat_id).await;
+            session_mgr.cancel_and_reset_conversation(chat_id).await;
             send_html(
                 &bot,
                 msg.chat.id,
@@ -400,9 +399,8 @@ async fn handle_resume(
     if trimmed.is_empty() {
         let recents = AgyExecutor::list_recent_conversations(8).await;
         if recents.is_empty() {
-            runtime.cancel_chat_turn(chat_id.0).await;
-            session_mgr.cancel_task(chat_id.0).await;
-            session_mgr.resume_conversation(chat_id.0, None).await;
+            runtime.cancel_chat_all(chat_id.0).await;
+            session_mgr.cancel_and_resume_conversation(chat_id.0, None).await;
             send_html(
                 bot,
                 chat_id,
@@ -430,10 +428,9 @@ async fn handle_resume(
         )
         .await?;
     } else {
-        runtime.cancel_chat_turn(chat_id.0).await;
-        session_mgr.cancel_task(chat_id.0).await;
+        runtime.cancel_chat_all(chat_id.0).await;
         session_mgr
-            .resume_conversation(chat_id.0, Some(trimmed.to_string()))
+            .cancel_and_resume_conversation(chat_id.0, Some(trimmed.to_string()))
             .await;
         send_html(
             bot,
@@ -736,7 +733,7 @@ async fn handle_cd(
     }
 
     let session = session_mgr.get_or_create(chat_id.0).await;
-    let target_path = resolve_user_path(path_trimmed, &session.workspace);
+    let target_path = resolve_user_path_async(path_trimmed, &session.workspace).await;
 
     match tokio::fs::metadata(&target_path).await {
         Ok(meta) if meta.is_dir() => {
@@ -834,8 +831,60 @@ async fn handle_add_dir(
     }
 
     let session = session_mgr.get_or_create(chat_id.0).await;
-    let target_path = resolve_user_path(path_trimmed, &session.workspace);
-    let path_str = target_path.to_string_lossy().into_owned();
+    let target_path = resolve_user_path_async(path_trimmed, &session.workspace).await;
+    let canonical = match tokio::fs::canonicalize(&target_path).await {
+        Ok(p) => p,
+        Err(_) => {
+            return send_html(
+                bot,
+                chat_id,
+                format!(
+                    "❌ 无法添加目录：路径 <code>{}</code> 不存在或无法访问。",
+                    text::escape_html(path_trimmed)
+                ),
+            )
+            .await;
+        }
+    };
+    if !tokio::fs::metadata(&canonical)
+        .await
+        .is_ok_and(|meta| meta.is_dir())
+    {
+        return send_html(
+            bot,
+            chat_id,
+            format!(
+                "❌ 无法添加目录：路径 <code>{}</code> 不是有效目录。",
+                text::escape_html(path_trimmed)
+            ),
+        )
+        .await;
+    }
+    let has_hidden = canonical.components().any(|comp| {
+        matches!(
+            comp,
+            std::path::Component::Normal(seg)
+                if seg.to_str().is_some_and(|s| s.starts_with('.'))
+        )
+    });
+    if has_hidden
+        || text::looks_sensitive(path_trimmed)
+        || text::looks_sensitive(&canonical.to_string_lossy())
+    {
+        warn!(
+            chat_id = chat_id.0,
+            raw_path = path_trimmed,
+            resolved = %canonical.display(),
+            "rejected hidden or sensitive /adddir path"
+        );
+        return send_html(
+            bot,
+            chat_id,
+            "🔒 <b>安全限制：</b>禁止添加隐藏目录（以 <code>.</code> 开头）或敏感系统目录。",
+        )
+        .await;
+    }
+    let path_str = canonical.to_string_lossy().into_owned();
     session_mgr.add_extra_dir(chat_id.0, path_str.clone()).await;
     send_html(
         bot,
@@ -1431,7 +1480,7 @@ pub(crate) async fn resolve_and_validate_tg_file_path(
     session: &ChatSession,
 ) -> Result<(PathBuf, u64), TgFileValidationError> {
     let workspace = session.get_valid_workspace();
-    let file_path = resolve_user_path(raw_path, &workspace);
+    let file_path = resolve_user_path_async(raw_path, &workspace).await;
 
     if text::looks_sensitive(raw_path) || text::looks_sensitive(&file_path.to_string_lossy()) {
         return Err(TgFileValidationError::Blocked(
@@ -1574,6 +1623,28 @@ async fn handle_cleanup(
     chat_id: ChatId,
     session_mgr: &SessionManager,
 ) -> ResponseResult<()> {
+    let status = session_mgr.global_status_snapshot().await;
+    if status.tg_running > 0 || status.qq_running > 0 || status.detached_count > 0 {
+        return send_html(
+            bot,
+            chat_id,
+            format!(
+                "⏳ <b>当前有活跃任务正在运行</b> (TG {} · QQ {} · 后台 {})，请等待任务结束或先执行 <code>/cancel</code> 后再清理。",
+                status.tg_running, status.qq_running, status.detached_count
+            ),
+        )
+        .await;
+    }
+
+    let Some(_exec_guard) = session_mgr.try_acquire_all_exec_slots() else {
+        return send_html(
+            bot,
+            chat_id,
+            "⏳ <b>当前算力槽位正在被占用</b>，请稍后再执行 <code>/cleanup</code>。",
+        )
+        .await;
+    };
+
     let wait_msg = bot
         .send_message(
             chat_id,
@@ -1581,6 +1652,11 @@ async fn handle_cleanup(
         )
         .parse_mode(ParseMode::Html)
         .await?;
+
+    let tracked = session_mgr.get_tracked_conversation_ids().await;
+    for (tracked_chat_id, _) in tracked {
+        crate::executor::evict_chat_worker(tracked_chat_id).await;
+    }
 
     let session = session_mgr.get_or_create(chat_id.0).await;
     let workspace = session.get_valid_workspace();
@@ -1605,7 +1681,7 @@ async fn handle_cancel(
     session_mgr: &SessionManager,
     runtime: &BotRuntime,
 ) -> ResponseResult<()> {
-    runtime.cancel_chat_turn(chat_id.0).await;
+    runtime.cancel_chat_all(chat_id.0).await;
     let (pid, was_running) = session_mgr.cancel_task(chat_id.0).await;
     if was_running {
         send_html(

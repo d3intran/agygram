@@ -475,6 +475,75 @@ async fn wait_for_surviving_bot(
     }
 }
 
+const TG_SUPERVISOR_BACKOFF_INITIAL: Duration = Duration::from_secs(2);
+const TG_SUPERVISOR_BACKOFF_MAX: Duration = Duration::from_secs(60);
+const TG_SUPERVISOR_HEALTHY_RESET: Duration = Duration::from_secs(120);
+
+/// Supervises the Telegram Bot daemon inside dual-bot mode so an unexpected network error or
+/// dependency panic never takes down QQ and auto-recovers with exponential backoff until
+/// `daemon_cancel` fires.
+async fn run_telegram_supervised(
+    config: Arc<Config>,
+    session_mgr: Arc<SessionManager>,
+    daemon_cancel: CancellationToken,
+) -> Result<()> {
+    let mut backoff = TG_SUPERVISOR_BACKOFF_INITIAL;
+    loop {
+        if daemon_cancel.is_cancelled() {
+            return Ok(());
+        }
+        let started_at = std::time::Instant::now();
+        let attempt_cancel = daemon_cancel.child_token();
+        let cfg = config.clone();
+        let mgr = session_mgr.clone();
+        let join_res = tokio::spawn(async move {
+            Box::pin(bot::run_bot_with_cancel(cfg, mgr, attempt_cancel)).await
+        })
+        .await;
+
+        if daemon_cancel.is_cancelled() {
+            match join_res {
+                Ok(Ok(())) => {}
+                Ok(Err(err)) => warn!("Telegram Bot exited with error during shutdown: {err:#}"),
+                Err(join_err) => warn!("Telegram Bot task panicked during shutdown: {join_err}"),
+            }
+            return Ok(());
+        }
+
+        if started_at.elapsed() >= TG_SUPERVISOR_HEALTHY_RESET {
+            backoff = TG_SUPERVISOR_BACKOFF_INITIAL;
+        }
+
+        match join_res {
+            Ok(Ok(())) => {
+                warn!(
+                    retry_secs = backoff.as_secs(),
+                    "Telegram Bot exited unexpectedly without shutdown signal; restarting with backoff"
+                );
+            }
+            Ok(Err(err)) => {
+                error!(
+                    retry_secs = backoff.as_secs(),
+                    "Telegram Bot terminated with error ({err:#}); restarting with backoff"
+                );
+            }
+            Err(join_err) => {
+                error!(
+                    retry_secs = backoff.as_secs(),
+                    "Telegram Bot task panicked ({join_err}); isolating failure and restarting with backoff"
+                );
+            }
+        }
+
+        tokio::select! {
+            biased;
+            () = daemon_cancel.cancelled() => return Ok(()),
+            () = tokio::time::sleep(backoff) => {}
+        }
+        backoff = (backoff * 2).min(TG_SUPERVISOR_BACKOFF_MAX);
+    }
+}
+
 async fn run_dual_bot_daemon(
     config: Arc<Config>,
     session_mgr: Arc<SessionManager>,
@@ -490,7 +559,7 @@ async fn run_dual_bot_daemon(
     let qq_cancel = shutdown_cancel.child_token();
 
     let mut tg_task =
-        tokio::spawn(async move { bot::run_bot_with_cancel(tg_config, tg_mgr, tg_cancel).await });
+        tokio::spawn(async move { run_telegram_supervised(tg_config, tg_mgr, tg_cancel).await });
     let mut qq_task =
         tokio::spawn(async move { qq::run_qq_bot_with_cancel(qq_config, qq_mgr, qq_cancel).await });
 
@@ -567,6 +636,7 @@ async fn run_dual_bot_daemon(
 const AUTO_CLEANUP_INITIAL_GRACE: Duration = Duration::from_secs(10 * 60);
 const AUTO_CLEANUP_INTERVAL: Duration = Duration::from_secs(24 * 60 * 60);
 const AUTO_CLEANUP_BUSY_RETRY: Duration = Duration::from_secs(30 * 60);
+const PRECOMPACT_BACKUP_MAX_AGE_DAYS: u64 = 7;
 
 #[inline]
 #[must_use]
@@ -588,7 +658,7 @@ fn spawn_idle_conversation_maintenance(
             () = tokio::time::sleep(AUTO_CLEANUP_INITIAL_GRACE) => {}
         }
 
-        let mut last_compacted_mtime: std::collections::HashMap<String, std::time::SystemTime> =
+        let mut last_compacted_cache: std::collections::HashMap<String, (u64, i64)> =
             std::collections::HashMap::new();
 
         loop {
@@ -613,16 +683,49 @@ fn spawn_idle_conversation_maintenance(
                 continue;
             }
 
-            let tracked = session_mgr.get_tracked_conversation_ids().await;
+            let tracked = session_mgr.get_tracked_conversations_with_compaction().await;
+            let mut tracked_conv_ids: Vec<String> = Vec::with_capacity(tracked.len());
+            for (_, conv_id, _, _) in &tracked {
+                if !tracked_conv_ids.iter().any(|existing| existing == conv_id) {
+                    tracked_conv_ids.push(conv_id.clone());
+                }
+            }
+            // Prune deleted/expired conversations so the tracking map never leaks across long uptimes.
+            last_compacted_cache
+                .retain(|cid, _| tracked_conv_ids.iter().any(|active| active == cid));
+
+            let now_unix = std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map_or(0, |d| i64::try_from(d.as_secs()).unwrap_or(i64::MAX));
+
             let mut chats_to_evict: Vec<i64> = Vec::new();
             let mut target_ids: Vec<String> = Vec::new();
-            for (chat_id, conv_id) in tracked {
-                if let Some((size_bytes, mtime)) = executor::conversation_db_stats(&conv_id)
-                    && executor::conversation_db_needs_compact(
+            for (chat_id, conv_id, persisted_size, persisted_unix) in tracked {
+                if cancel.is_cancelled() {
+                    return;
+                }
+                let cached = last_compacted_cache.get(&conv_id).copied();
+                let (eff_size, eff_unix) = match (persisted_size, persisted_unix, cached) {
+                    (Some(ps), Some(pu), Some((cs, cu))) => {
+                        if cu > pu {
+                            (Some(cs), Some(cu))
+                        } else {
+                            (Some(ps), Some(pu))
+                        }
+                    }
+                    (Some(ps), Some(pu), None) => (Some(ps), Some(pu)),
+                    (None, _, Some((cs, cu))) | (_, None, Some((cs, cu))) => (Some(cs), Some(cu)),
+                    (ps, pu, None) => (ps, pu),
+                };
+
+                if let Some((size_bytes, mtime)) =
+                    executor::conversation_db_stats_async(&conv_id).await
+                    && executor::conversation_db_needs_compact_with_growth(
                         size_bytes,
                         mtime,
-                        last_compacted_mtime.get(&conv_id).copied(),
-                        executor::AUTO_COMPACT_DB_MIN_BYTES,
+                        eff_size,
+                        eff_unix,
+                        now_unix,
                     )
                 {
                     chats_to_evict.push(chat_id);
@@ -632,8 +735,23 @@ fn spawn_idle_conversation_maintenance(
                 }
             }
 
+            // Acquire ALL execution slots exclusively so no concurrent TG/QQ turn can open
+            // SQLite DBs mid-compaction or exceed the host memory budget.
+            let Some(exec_guard) = session_mgr.try_acquire_all_exec_slots() else {
+                debug!(
+                    retry_secs = AUTO_CLEANUP_BUSY_RETRY.as_secs(),
+                    "Execution slots busy before maintenance; deferring"
+                );
+                tokio::select! {
+                    biased;
+                    () = cancel.cancelled() => return,
+                    () = tokio::time::sleep(AUTO_CLEANUP_BUSY_RETRY) => {}
+                }
+                continue;
+            };
+
             if target_ids.is_empty() {
-                debug!("Periodic idle conversation maintenance: no modified DB >= 10 MiB");
+                debug!("Periodic idle conversation maintenance: no DB meets growth/cooldown floor");
             } else {
                 // Evict parked idle persistent workers only for chats whose DB needs compaction so
                 // `agy conversations compact` does not skip them as "open in another process".
@@ -642,11 +760,12 @@ fn spawn_idle_conversation_maintenance(
                 }
 
                 let recheck = session_mgr.global_status_snapshot().await;
-                if !is_runtime_idle_for_maintenance(&recheck) {
+                if recheck.tg_running > 0 || recheck.qq_running > 0 || recheck.detached_count > 0 {
                     debug!(
                         retry_secs = AUTO_CLEANUP_BUSY_RETRY.as_secs(),
                         "Turn started during idle worker eviction; deferring DB compaction"
                     );
+                    drop(exec_guard);
                     tokio::select! {
                         biased;
                         () = cancel.cancelled() => return,
@@ -657,10 +776,18 @@ fn spawn_idle_conversation_maintenance(
 
                 match executor::compact_agy_conversations_targeted(&target_ids).await {
                     Ok(summary) => {
+                        let compacted_unix = std::time::SystemTime::now()
+                            .duration_since(std::time::UNIX_EPOCH)
+                            .map_or(now_unix, |d| i64::try_from(d.as_secs()).unwrap_or(i64::MAX));
                         for conv_id in &target_ids {
-                            if let Some((_, post_mtime)) = executor::conversation_db_stats(conv_id)
+                            if let Some((post_size, _)) =
+                                executor::conversation_db_stats_async(conv_id).await
                             {
-                                last_compacted_mtime.insert(conv_id.clone(), post_mtime);
+                                last_compacted_cache
+                                    .insert(conv_id.clone(), (post_size, compacted_unix));
+                                session_mgr
+                                    .record_db_compaction(conv_id, post_size, compacted_unix)
+                                    .await;
                             }
                         }
                         info!(
@@ -676,6 +803,21 @@ fn spawn_idle_conversation_maintenance(
                     ),
                 }
             }
+
+            let pruned_backups = executor::prune_stale_precompact_backups(
+                PRECOMPACT_BACKUP_MAX_AGE_DAYS,
+                &tracked_conv_ids,
+            )
+            .await;
+            if pruned_backups > 0 {
+                info!(
+                    pruned = pruned_backups,
+                    max_age_days = PRECOMPACT_BACKUP_MAX_AGE_DAYS,
+                    "Pruned stale pre-compact conversation backups"
+                );
+            }
+
+            drop(exec_guard);
 
             tokio::select! {
                 biased;

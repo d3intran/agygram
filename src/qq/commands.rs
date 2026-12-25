@@ -16,12 +16,12 @@ use crate::models::{
     refresh_models_now, resolve_model_input, trigger_background_model_refresh_if_stale,
 };
 use crate::quota::{QuotaFetcher, QuotaOverview};
-use crate::session::{ChatSession, SessionManager, resolve_user_path};
-use crate::text::{levenshtein_distance, looks_sensitive, truncate_chars};
+use crate::session::{ChatSession, SessionManager, resolve_user_path_async};
+use crate::text::{looks_sensitive, truncate_chars};
 use anyhow::Result;
 use std::borrow::Cow;
 use std::fmt::Write;
-use std::path::PathBuf;
+use std::path::{Component, PathBuf};
 use tracing::{info, warn};
 
 /// Built-in Antigravity CLI native slash commands allowed to pass straight through to `agy`.
@@ -139,19 +139,26 @@ pub(crate) fn requires_shared_group_admin(cmd: &str, _arg: &str) -> bool {
             | "/dirs"
             | "/pwd"
             | "/swarm"
+            | "/goal"
+            | "/plan"
+            | "/grill-me"
             | "/schedule"
+            | "/learn"
+            | "/boost"
             | "/update"
     )
 }
 
-/// Finds the closest known QQ slash command within edit distance `<= 2` (or `<= 1` for very
-/// short `<= 3`-char commands to avoid noisy false matches like `/old` -> `/cd`).
-#[must_use]
 /// Optimal String Alignment (restricted Damerau-Levenshtein) distance counting adjacent
-/// character transpositions (`/modle` -> `/model`, `/vioce` -> `/voice`) as 1 edit.
-fn typo_edit_distance(a: &str, b: &str) -> usize {
-    let a_chars: Vec<char> = a.chars().collect();
-    let b_chars: Vec<char> = b.chars().collect();
+/// character transpositions (`/modle` -> `/model`, `/vioce` -> `/voice`) as 1 edit, reusing
+/// flat caller-owned row buffers to avoid per-candidate heap allocations.
+fn typo_edit_distance_with_buf(
+    a_chars: &[char],
+    b_chars: &[char],
+    prev2: &mut Vec<usize>,
+    prev1: &mut Vec<usize>,
+    curr: &mut Vec<usize>,
+) -> usize {
     let m = a_chars.len();
     let n = b_chars.len();
     if m == 0 {
@@ -160,47 +167,70 @@ fn typo_edit_distance(a: &str, b: &str) -> usize {
     if n == 0 {
         return m;
     }
-    let mut dp = vec![vec![0usize; n + 1]; m + 1];
-    for (i, row) in dp.iter_mut().enumerate().take(m + 1) {
-        row[0] = i;
-    }
-    for (j, cell) in dp[0].iter_mut().enumerate().take(n + 1) {
+
+    let row_len = n + 1;
+    prev2.resize(row_len, 0);
+    prev1.resize(row_len, 0);
+    curr.resize(row_len, 0);
+
+    for (j, cell) in prev1.iter_mut().enumerate().take(row_len) {
         *cell = j;
     }
+
     for i in 1..=m {
+        curr[0] = i;
+        let a_cur = a_chars[i - 1];
         for j in 1..=n {
-            let cost = usize::from(a_chars[i - 1] != b_chars[j - 1]);
-            let mut best = (dp[i - 1][j] + 1)
-                .min(dp[i][j - 1] + 1)
-                .min(dp[i - 1][j - 1] + cost);
-            if i > 1
-                && j > 1
-                && a_chars[i - 1] == b_chars[j - 2]
-                && a_chars[i - 2] == b_chars[j - 1]
-            {
-                best = best.min(dp[i - 2][j - 2] + 1);
+            let b_cur = b_chars[j - 1];
+            let cost = usize::from(a_cur != b_cur);
+            let mut best = (prev1[j] + 1)
+                .min(curr[j - 1] + 1)
+                .min(prev1[j - 1] + cost);
+            if i > 1 && j > 1 && a_cur == b_chars[j - 2] && a_chars[i - 2] == b_cur {
+                best = best.min(prev2[j - 2] + 1);
             }
-            dp[i][j] = best;
+            curr[j] = best;
         }
+        std::mem::swap(prev2, prev1);
+        std::mem::swap(prev1, curr);
     }
-    dp[m][n]
+    prev1[n]
 }
 
+/// Finds the closest known QQ slash command within edit distance `<= 2` (or `<= 1` for very
+/// short `<= 3`-char commands to avoid noisy false matches like `/old` -> `/cd`).
+#[must_use]
 pub(crate) fn suggest_qq_command(unknown_cmd: &str) -> Option<&'static str> {
     let lower = unknown_cmd.trim().to_ascii_lowercase();
     let input_name = lower.strip_prefix('/')?;
-    let input_len = input_name.chars().count();
+    let input_chars: Vec<char> = input_name.chars().collect();
+    let input_len = input_chars.len();
     if input_len < 2 {
         return None;
     }
     let max_dist = if input_len <= 3 { 1 } else { 2 };
 
+    let mut cand_chars = Vec::with_capacity(16);
+    let mut prev2 = Vec::with_capacity(20);
+    let mut prev1 = Vec::with_capacity(20);
+    let mut curr = Vec::with_capacity(20);
     let mut best: Option<(usize, usize, &'static str)> = None;
+
     for &candidate in KNOWN_QQ_COMMANDS {
         let cand_name = candidate.trim_start_matches('/');
-        let dist = typo_edit_distance(input_name, cand_name)
-            .min(levenshtein_distance(input_name, cand_name));
-        let len_diff = input_len.abs_diff(cand_name.chars().count());
+        cand_chars.clear();
+        cand_chars.extend(cand_name.chars());
+        let len_diff = input_len.abs_diff(cand_chars.len());
+        if len_diff > max_dist || best.is_some_and(|(best_d, _, _)| len_diff > best_d) {
+            continue;
+        }
+        let dist = typo_edit_distance_with_buf(
+            &input_chars,
+            &cand_chars,
+            &mut prev2,
+            &mut prev1,
+            &mut curr,
+        );
         if dist > 0
             && dist <= max_dist
             && best.is_none_or(|(best_d, best_ld, _)| (dist, len_diff) < (best_d, best_ld))
@@ -371,6 +401,16 @@ pub(crate) async fn handle_qq_command<'a>(
     }
 
     let cmd_raw = content.split_whitespace().next().unwrap_or_default();
+    // Unix file paths such as `/home/azureuser/foo.txt 帮我看下` start with `/` and contain a
+    // second `/` in the first token; treat them as normal prompt text instead of unknown commands.
+    if cmd_raw.len() > 1 && cmd_raw[1..].contains('/') {
+        return Ok(CommandOutcome::ExecutePrompt {
+            prompt_text: Cow::Borrowed(content),
+            voice_requested: false,
+            raw_slash_command: false,
+        });
+    }
+
     let cmd = cmd_raw.to_ascii_lowercase();
     // Split on the original text so `/MODEL opus` preserves argument casing.
     let arg = content
@@ -379,10 +419,14 @@ pub(crate) async fn handle_qq_command<'a>(
 
     let speaker_tag = context::member_short_tag(meta.sender_openid);
 
-    // P0: Shared-group RBAC guard for sensitive/mutating commands.
+    // P0: Shared-group RBAC guard for sensitive/mutating commands (allowing the active foreground
+    // turn's own speaker to `/cancel` or `/stop` their own stuck turn).
+    let is_self_cancel_allowed = matches!(cmd.as_str(), "/cancel" | "/stop")
+        && runtime.is_active_speaker(chat_id, meta.sender_openid);
     if meta.is_shared_group
         && requires_shared_group_admin(&cmd, arg)
         && !config.is_qq_admin(meta.sender_openid)
+        && !is_self_cancel_allowed
     {
         warn!(
             chat_id,
@@ -431,8 +475,8 @@ pub(crate) async fn handle_qq_command<'a>(
         }
         "/new" | "/reset" | "/clear" => {
             let cancelled_turns = runtime.cancel_chat(chat_id);
-            let (pid, was_running) = session_mgr.cancel_task(chat_id).await;
-            session_mgr.reset_conversation(chat_id).await;
+            runtime.clear_content_filter_hint(chat_id);
+            let (pid, was_running) = session_mgr.cancel_and_reset_conversation(chat_id).await;
             info!(
                 chat_id,
                 cmd = %cmd,
@@ -596,16 +640,22 @@ pub(crate) async fn handle_qq_command<'a>(
                 .await?;
             } else {
                 let session = session_mgr.get_or_create(chat_id).await;
-                let resolved = resolve_user_path(arg, &session.workspace);
-                let path_str = resolved.to_string_lossy().into_owned();
-                session_mgr.add_extra_dir(chat_id, path_str.clone()).await;
-                reply(
-                    client,
-                    target,
-                    msg_id,
-                    &format!("📂 已添加附加工作目录：\n`{path_str}`"),
-                )
-                .await?;
+                match validate_extra_dir_path(arg, &session.workspace).await {
+                    Ok(validated) => {
+                        let path_str = validated.to_string_lossy().into_owned();
+                        session_mgr.add_extra_dir(chat_id, path_str.clone()).await;
+                        reply(
+                            client,
+                            target,
+                            msg_id,
+                            &format!("📂 已添加附加工作目录：\n`{path_str}`"),
+                        )
+                        .await?;
+                    }
+                    Err(reason) => {
+                        reply(client, target, msg_id, &reason).await?;
+                    }
+                }
             }
             Ok(CommandOutcome::Handled)
         }
@@ -621,7 +671,7 @@ pub(crate) async fn handle_qq_command<'a>(
                 .await?;
             } else {
                 let session = session_mgr.get_or_create(chat_id).await;
-                let resolved = resolve_user_path(arg, &session.workspace);
+                let resolved = resolve_user_path_async(arg, &session.workspace).await;
                 let path_str = resolved.to_string_lossy().into_owned();
                 let removed = session_mgr.remove_extra_dir(chat_id, &path_str).await
                     || session_mgr.remove_extra_dir(chat_id, arg).await;
@@ -682,6 +732,22 @@ pub(crate) async fn handle_qq_command<'a>(
                 .iter()
                 .any(|native| native.eq_ignore_ascii_case(&cmd))
             {
+                if meta.is_shared_group && !config.is_qq_admin(meta.sender_openid) {
+                    warn!(
+                        chat_id,
+                        cmd = %cmd,
+                        speaker = %speaker_tag,
+                        "Blocked non-admin QQ shared-group native agy slash command"
+                    );
+                    reply(
+                        client,
+                        target,
+                        msg_id,
+                        &format!("🔒 权限不足：当前为共享群聊，指令 `{cmd}` 仅限管理员操作。"),
+                    )
+                    .await?;
+                    return Ok(CommandOutcome::Handled);
+                }
                 info!(
                     chat_id,
                     cmd = %cmd,
@@ -702,6 +768,24 @@ pub(crate) async fn handle_qq_command<'a>(
                     .iter()
                     .any(|s| s.eq_ignore_ascii_case(skill_candidate))
                 {
+                    if meta.is_shared_group && !config.is_qq_admin(meta.sender_openid) {
+                        warn!(
+                            chat_id,
+                            cmd = %cmd,
+                            speaker = %speaker_tag,
+                            "Blocked non-admin QQ shared-group skill slash command"
+                        );
+                        reply(
+                            client,
+                            target,
+                            msg_id,
+                            &format!(
+                                "🔒 权限不足：当前为共享群聊，技能指令 `{cmd}` 仅限管理员操作。"
+                            ),
+                        )
+                        .await?;
+                        return Ok(CommandOutcome::Handled);
+                    }
                     info!(
                         chat_id,
                         cmd = %cmd,
@@ -1088,6 +1172,37 @@ fn format_cleanup_summary(
     )
 }
 
+async fn validate_extra_dir_path(
+    raw_arg: &str,
+    workspace: &str,
+) -> std::result::Result<PathBuf, String> {
+    if looks_sensitive(raw_arg) {
+        return Err("🔒 拒绝添加敏感或受限目录作为附加工作区。".to_string());
+    }
+    let resolved = resolve_user_path_async(raw_arg, workspace).await;
+    let meta = match tokio::fs::metadata(&resolved).await {
+        Ok(m) => m,
+        Err(_) => {
+            return Err(format!("❌ 目录不存在或无法访问：`{}`", resolved.display()));
+        }
+    };
+    if !meta.is_dir() {
+        return Err(format!("❌ 路径不是有效目录：`{}`", resolved.display()));
+    }
+    let canonical = tokio::fs::canonicalize(&resolved).await.unwrap_or(resolved);
+    let has_hidden = canonical.components().any(|comp| match comp {
+        Component::Normal(seg) => seg.to_str().is_some_and(|s| s.starts_with('.')),
+        _ => false,
+    });
+    let in_system_dir = ["/etc", "/proc", "/sys", "/dev"]
+        .iter()
+        .any(|prefix| canonical.starts_with(prefix));
+    if has_hidden || in_system_dir || looks_sensitive(&canonical.to_string_lossy()) {
+        return Err("🔒 拒绝添加隐藏、敏感或系统目录作为附加工作区。".to_string());
+    }
+    Ok(canonical)
+}
+
 async fn handle_cleanup_command(
     client: &QqClient,
     session_mgr: &SessionManager,
@@ -1095,6 +1210,35 @@ async fn handle_cleanup_command(
     chat_id: i64,
     msg_id: &str,
 ) -> Result<()> {
+    let status = session_mgr.global_status_snapshot().await;
+    let active_turns = status
+        .tg_running
+        .saturating_add(status.qq_running)
+        .saturating_add(status.detached_count);
+    if active_turns > 0 {
+        reply(
+            client,
+            target,
+            msg_id,
+            &format!(
+                "⏳ 当前仍有 {active_turns} 个活跃/后台任务正在运行，为避免与 SQLite 会话库冲突，请待任务结束或 `/cancel` 后再执行 `/cleanup`。"
+            ),
+        )
+        .await?;
+        return Ok(());
+    }
+
+    let Some(exclusive_slots) = session_mgr.try_acquire_all_exec_slots() else {
+        reply(
+            client,
+            target,
+            msg_id,
+            "⏳ 当前存在正在占用的执行槽位，为避免与并发任务冲突，请稍后再试 `/cleanup`。",
+        )
+        .await?;
+        return Ok(());
+    };
+
     let session = session_mgr.get_or_create(chat_id).await;
     let workspace = session.get_valid_workspace();
 
@@ -1106,6 +1250,7 @@ async fn handle_cleanup_command(
         },
         crate::qq::media::run_scratch_gc_now(&workspace),
     );
+    drop(exclusive_slots);
 
     let summary = format_cleanup_summary(&compact_res, &clean_res, removed_files, freed_bytes);
     reply(client, target, msg_id, &summary).await?;
@@ -1125,8 +1270,10 @@ async fn handle_resume_command(
         let recents = AgyExecutor::list_recent_conversations(8).await;
         if recents.is_empty() {
             runtime.cancel_chat(chat_id);
-            session_mgr.cancel_task(chat_id).await;
-            session_mgr.resume_conversation(chat_id, None).await;
+            runtime.clear_content_filter_hint(chat_id);
+            let _ = session_mgr
+                .cancel_and_resume_conversation(chat_id, None)
+                .await;
             reply(
                 client,
                 target,
@@ -1165,9 +1312,9 @@ async fn handle_resume_command(
     }
 
     runtime.cancel_chat(chat_id);
-    session_mgr.cancel_task(chat_id).await;
-    session_mgr
-        .resume_conversation(chat_id, Some(arg.to_string()))
+    runtime.clear_content_filter_hint(chat_id);
+    let _ = session_mgr
+        .cancel_and_resume_conversation(chat_id, Some(arg.to_string()))
         .await;
     reply(
         client,
@@ -1695,7 +1842,7 @@ async fn handle_workspace_command(
     }
 
     let session = session_mgr.get_or_create(chat_id).await;
-    let target_path = resolve_user_path(arg, &session.workspace);
+    let target_path = resolve_user_path_async(arg, &session.workspace).await;
     let is_existing_dir = tokio::fs::metadata(&target_path)
         .await
         .is_ok_and(|meta| meta.is_dir());
@@ -1741,7 +1888,7 @@ async fn handle_file_command(
 
     let session = session_mgr.get_or_create(chat_id).await;
     let workspace = session.get_valid_workspace();
-    let file_path = resolve_user_path(arg, &workspace);
+    let file_path = resolve_user_path_async(arg, &workspace).await;
 
     let mut allowed_roots = vec![
         PathBuf::from(&workspace),
@@ -2544,7 +2691,12 @@ mod tests {
             "/remote on",
             "/thinking on",
             "/swarm test",
+            "/goal build",
+            "/plan refactor",
+            "/grill-me auth",
             "/schedule test",
+            "/learn rust",
+            "/boost speed",
             "/update",
         ] {
             let out = handle_qq_command(
@@ -2669,6 +2821,148 @@ mod tests {
         assert!(sent.contains("权限不足"));
         assert!(sent.contains("GUEST_OPENID"));
         assert!(sent.contains("GRP_SHARED"));
+
+        // Non-admin speaker owning the active turn CAN `/cancel` their own stuck turn, while
+        // another non-admin member is still blocked.
+        let active_gen = mgr.begin_turn(chat_id).await.unwrap();
+        let (_turn_guard, turn_cancel) = runtime.register_turn(chat_id);
+        let _speaker_guard = runtime.set_active_speaker(chat_id, active_gen, "GUEST_OPENID");
+        let other_guest_meta = IncomingMeta {
+            sender_openid: "OTHER_GUEST_OPENID",
+            is_group: true,
+            is_shared_group: true,
+            ..IncomingMeta::default()
+        };
+        handle_qq_command(
+            &client,
+            &cfg,
+            &mgr,
+            &runtime,
+            target,
+            chat_id,
+            "/cancel",
+            "m_other_cancel",
+            other_guest_meta,
+        )
+        .await
+        .unwrap();
+        assert!(
+            !turn_cancel.is_cancelled(),
+            "unrelated non-admin must not cancel another speaker's turn"
+        );
+        handle_qq_command(
+            &client,
+            &cfg,
+            &mgr,
+            &runtime,
+            target,
+            chat_id,
+            "/cancel",
+            "m_self_cancel",
+            guest_meta,
+        )
+        .await
+        .unwrap();
+        assert!(
+            turn_cancel.is_cancelled(),
+            "active speaker must be allowed to /cancel their own stuck turn"
+        );
+
+        server.abort();
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn test_unix_paths_pass_through_and_adddir_validates_target_directory() {
+        let (base_url, recorded, server) = spawn_recording_qq_server().await;
+        let dir = std::env::temp_dir().join(format!(
+            "agygram_qq_path_adddir_test_{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        let valid_sub = dir.join("valid_repo");
+        let hidden_sub = dir.join(".hidden_dir");
+        std::fs::create_dir_all(&valid_sub).unwrap();
+        std::fs::create_dir_all(&hidden_sub).unwrap();
+        let regular_file = dir.join("plain.txt");
+        std::fs::write(&regular_file, "hello").unwrap();
+
+        let cfg = Config {
+            default_workspace: dir.to_string_lossy().into_owned(),
+            ..Config::default()
+        };
+        let mgr = SessionManager::with_storage_path(
+            dir.to_string_lossy().into_owned(),
+            String::new(),
+            "accept-edits".to_string(),
+            dir.join("sessions.json"),
+        );
+        let runtime = QqRuntime::new(CancellationToken::new());
+        let client = QqClient::new_for_test("id", "sec", &base_url, &base_url);
+        let target = QqTarget::C2c("u_path_test");
+        let chat_id = qq_openid_to_chat_id("u_path_test");
+        let meta = IncomingMeta {
+            sender_openid: "u_path_test",
+            is_group: false,
+            is_shared_group: false,
+            ..IncomingMeta::default()
+        };
+
+        // Unix file paths starting with `/` must pass through as normal prompt text.
+        let path_msg = "/home/azureuser/foo.txt 帮我看下";
+        let out = handle_qq_command(
+            &client, &cfg, &mgr, &runtime, target, chat_id, path_msg, "mp1", meta,
+        )
+        .await
+        .unwrap();
+        assert_eq!(
+            out,
+            CommandOutcome::ExecutePrompt {
+                prompt_text: Cow::Borrowed(path_msg),
+                voice_requested: false,
+                raw_slash_command: false,
+            }
+        );
+
+        // `/adddir` rejects missing dir, regular file, and hidden/sensitive dirs.
+        for bad_arg in ["missing_dir", "plain.txt", ".hidden_dir", "/etc"] {
+            handle_qq_command(
+                &client,
+                &cfg,
+                &mgr,
+                &runtime,
+                target,
+                chat_id,
+                &format!("/adddir {bad_arg}"),
+                "mp_bad",
+                meta,
+            )
+            .await
+            .unwrap();
+        }
+        assert!(mgr.get_or_create(chat_id).await.extra_dirs.is_empty());
+
+        // `/adddir` accepts an existing non-hidden directory.
+        handle_qq_command(
+            &client,
+            &cfg,
+            &mgr,
+            &runtime,
+            target,
+            chat_id,
+            "/adddir valid_repo",
+            "mp_ok",
+            meta,
+        )
+        .await
+        .unwrap();
+        assert_eq!(mgr.get_or_create(chat_id).await.extra_dirs.len(), 1);
+
+        let sent = recorded.lock().unwrap().join("\n");
+        assert!(sent.contains("目录不存在或无法访问"));
+        assert!(sent.contains("不是有效目录"));
+        assert!(sent.contains("拒绝添加"));
+        assert!(sent.contains("已添加附加工作目录"));
 
         server.abort();
         let _ = std::fs::remove_dir_all(&dir);

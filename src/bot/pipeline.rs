@@ -31,10 +31,14 @@ const MAX_BOT_REPLY_CONTEXT_CHARS: usize = 200;
 const MAX_PRESERVED_REPLY_PATHS: usize = 4;
 const MAX_STREAM_THINKING_CHARS: usize = 1500;
 const MAX_STREAM_THINKING_BYTES: usize = MAX_STREAM_THINKING_CHARS * 4 + 256;
+const MAX_STREAM_ACCUMULATED_BYTES: usize = 512 * 1024;
+const STREAM_SEAL_MIN_BYTES: usize = 1200;
+const STREAM_SEAL_TARGET_BYTES: usize = 3400;
 
 const TG_PLAIN_LINK_HINT: &str =
     "聊天中提及本地文件用文件名或反引号即可，勿输出不可点击的 `file://` 链接。";
 const CONVERSATION_RESET_NOTICE: &str = "⚠️ 原会话已过期或被清理，已自动开启新会话继续回答。";
+const PENDING_CANCEL_NOTICE: &str = "上一轮任务已被用户取消，用户未看到上一轮回复。";
 
 /// Builds the Telegram turn system prompt, injecting the ~1.4 KB `WIDGET_PROMPT_GUIDE` ONLY when
 /// the turn actually asks for an interactive card/dashboard/quiz/mini-game.
@@ -301,11 +305,20 @@ struct ActiveTurnEntry {
     handle: tokio::task::JoinHandle<()>,
 }
 
-/// Shared coordinator runtime managing graceful daemon cancellation and per-chat active turn tasks.
+struct DetachedTurnEntry {
+    generation: u64,
+    cancel: CancellationToken,
+    handle: tokio::task::JoinHandle<()>,
+}
+
+/// Shared coordinator runtime managing graceful daemon cancellation, per-chat foreground turns,
+/// and detached follow-up streams (which survive subsequent foreground turns until explicitly
+/// cancelled by `/cancel`, `/new`, `/resume`, or daemon shutdown).
 #[derive(Clone)]
 pub struct BotRuntime {
     pub cancel: CancellationToken,
     turns: Arc<Mutex<FxHashMap<i64, ActiveTurnEntry>>>,
+    detached_turns: Arc<Mutex<FxHashMap<i64, Vec<DetachedTurnEntry>>>>,
 }
 
 impl BotRuntime {
@@ -314,13 +327,28 @@ impl BotRuntime {
         Self {
             cancel,
             turns: Arc::new(Mutex::new(FxHashMap::default())),
+            detached_turns: Arc::new(Mutex::new(FxHashMap::default())),
         }
     }
 
+    /// Cancels ONLY the foreground turn for `chat_id` (used by `interrupt_on_new_message`),
+    /// leaving any unrelated detached background follow-up streams alive.
     pub async fn cancel_chat_turn(&self, chat_id: i64) {
         let map = self.turns.lock().await;
         if let Some(entry) = map.get(&chat_id) {
             entry.cancel.cancel();
+        }
+    }
+
+    /// Cancels BOTH the foreground turn and all detached follow-up streams for `chat_id`
+    /// (used by explicit `/cancel`, `/new`, `/resume`, and equivalent inline callbacks).
+    pub async fn cancel_chat_all(&self, chat_id: i64) {
+        self.cancel_chat_turn(chat_id).await;
+        let detached = self.detached_turns.lock().await;
+        if let Some(entries) = detached.get(&chat_id) {
+            for entry in entries {
+                entry.cancel.cancel();
+            }
         }
     }
 
@@ -334,10 +362,46 @@ impl BotRuntime {
         }
     }
 
-    /// Signals cancellation to all active turns and waits briefly for them to tear down cleanly.
+    async fn spawn_detached_followup<F>(
+        &self,
+        chat_id: i64,
+        generation: u64,
+        cancel: CancellationToken,
+        fut: F,
+    ) where
+        F: Future<Output = ()> + Send + 'static,
+    {
+        let mut detached_map = self.detached_turns.lock().await;
+        let runtime_clone = self.clone();
+        let handle = tokio::spawn(async move {
+            fut.await;
+            runtime_clone.clear_detached_turn(chat_id, generation).await;
+        });
+        detached_map
+            .entry(chat_id)
+            .or_default()
+            .push(DetachedTurnEntry {
+                generation,
+                cancel,
+                handle,
+            });
+    }
+
+    async fn clear_detached_turn(&self, chat_id: i64, generation: u64) {
+        let mut detached_map = self.detached_turns.lock().await;
+        if let Some(entries) = detached_map.get_mut(&chat_id) {
+            entries.retain(|e| e.generation != generation);
+            if entries.is_empty() {
+                detached_map.remove(&chat_id);
+            }
+        }
+    }
+
+    /// Signals cancellation to all active foreground and detached turns and waits briefly for
+    /// them to tear down cleanly.
     pub async fn shutdown_all(&self) {
         self.cancel.cancel();
-        let handles: Vec<tokio::task::JoinHandle<()>> = {
+        let mut handles: Vec<tokio::task::JoinHandle<()>> = {
             let mut map = self.turns.lock().await;
             map.drain()
                 .map(|(_, entry)| {
@@ -346,6 +410,15 @@ impl BotRuntime {
                 })
                 .collect()
         };
+        {
+            let mut detached_map = self.detached_turns.lock().await;
+            for (_, entries) in detached_map.drain() {
+                for entry in entries {
+                    entry.cancel.cancel();
+                    handles.push(entry.handle);
+                }
+            }
+        }
         if handles.is_empty() {
             return;
         }
@@ -544,9 +617,9 @@ pub(crate) async fn dispatch_prompt_with_options(
                 }
                 return Ok(());
             } else {
-                info!(chat_id, "interrupting running turn due to new message");
+                info!(chat_id, "interrupting running foreground turn due to new message");
                 runtime.cancel_chat_turn(chat_id).await;
-                session_mgr.cancel_task(chat_id).await;
+                session_mgr.cancel_foreground_turn(chat_id).await;
                 was_interrupted = true;
 
                 match session_mgr.begin_turn(chat_id).await {
@@ -585,12 +658,25 @@ pub(crate) async fn dispatch_prompt_with_options(
         caption_body.trim().to_string()
     };
 
-    let turn_guard = TurnGuard::new(session_mgr.clone(), chat_id, generation);
+    let mut turn_guard = TurnGuard::new(session_mgr.clone(), chat_id, generation);
     let turn_cancel = runtime.cancel.child_token();
 
-    // Hold `turns` mutex synchronously across spawn + insert so `clear_turn` inside the task can
-    // never overtake `insert`.
+    // Hold `turns` mutex synchronously across generation verification + spawn + insert so a
+    // concurrent `/cancel`, `/new`, or `/resume` in the gap after `begin_turn` cannot be missed
+    // and `clear_turn` inside the task can never overtake `insert`.
     let mut turns_map = runtime.turns.lock().await;
+    if runtime.cancel.is_cancelled()
+        || !session_mgr.is_generation_current(chat_id, generation).await
+    {
+        turn_guard.disarm();
+        info!(
+            chat_id,
+            generation,
+            "turn cancelled or superseded before registration; skipping spawn"
+        );
+        return Ok(());
+    }
+
     let task_runtime = runtime.clone();
     let task_cancel = turn_cancel.clone();
     let handle = tokio::spawn(async move {
@@ -607,7 +693,7 @@ pub(crate) async fn dispatch_prompt_with_options(
             raw_slash_command,
             was_interrupted,
             turn_cancel: task_cancel,
-            daemon_cancel: task_runtime.cancel.clone(),
+            runtime: task_runtime.clone(),
             turn_guard,
         };
         if let Err(err) = Box::pin(run_chat_turn(ctx)).await {
@@ -644,7 +730,7 @@ struct TurnTaskContext {
     raw_slash_command: bool,
     was_interrupted: bool,
     turn_cancel: CancellationToken,
-    daemon_cancel: CancellationToken,
+    runtime: BotRuntime,
     turn_guard: TurnGuard,
 }
 
@@ -688,6 +774,41 @@ impl Drop for PlaceholderState {
     fn drop(&mut self) {
         if let Self::Pending(handle) = self {
             handle.abort();
+        }
+    }
+}
+
+async fn cleanup_cancelled_messages(
+    bot: &Bot,
+    target_chat: ChatId,
+    msg_ids: &[MessageId],
+    placeholder: Option<&mut PlaceholderState>,
+) {
+    let mut ids: Vec<MessageId> = msg_ids.to_vec();
+    if ids.is_empty()
+        && let Some(ph) = placeholder
+    {
+        match std::mem::replace(ph, PlaceholderState::Failed) {
+            PlaceholderState::Ready(id) => ids.push(id),
+            PlaceholderState::Pending(handle) => {
+                if handle.is_finished() {
+                    if let Ok(Some(id)) = handle.await {
+                        ids.push(id);
+                    }
+                } else {
+                    handle.abort();
+                }
+            }
+            PlaceholderState::Failed => {}
+        }
+    }
+
+    for msg_id in ids {
+        if bot.delete_message(target_chat, msg_id).await.is_err() {
+            let _ = bot
+                .edit_message_text(target_chat, msg_id, "<i>⏹️ 已取消</i>")
+                .parse_mode(ParseMode::Html)
+                .await;
         }
     }
 }
@@ -758,7 +879,12 @@ async fn run_chat_turn(mut ctx: TurnTaskContext) -> ResponseResult<()> {
         log_telegram_err(chat_id, "send_interrupt_notice", err);
     }
 
-    if ctx.turn_cancel.is_cancelled() {
+    if ctx.turn_cancel.is_cancelled()
+        || !ctx
+            .session_mgr
+            .is_generation_current(chat_id, ctx.generation)
+            .await
+    {
         return Ok(());
     }
 
@@ -813,10 +939,22 @@ async fn run_chat_turn(mut ctx: TurnTaskContext) -> ResponseResult<()> {
         )
     };
 
+    let is_compact_turn = ctx
+        .text_part
+        .split_whitespace()
+        .next()
+        .is_some_and(|tok| tok.eq_ignore_ascii_case("/compact"));
+    let pending_cancel_notice = !ctx.raw_slash_command
+        && !is_compact_turn
+        && ctx.session_mgr.take_pending_cancel_notice(chat_id).await;
+
     // Preserve a leading `/` at position 0 so native `agy` commands/skills are not blocked.
     let starts_with_slash = ctx.text_part.trim_start().starts_with('/');
     if starts_with_slash {
         prompt_content.push_str(&ctx.text_part);
+        if pending_cancel_notice {
+            let _ = write!(prompt_content, "\n\n[系统提示: {PENDING_CANCEL_NOTICE}]");
+        }
         if let Some(ref reply_ctx) = reply_context {
             prompt_content.push_str("\n\n");
             prompt_content.push_str(reply_ctx);
@@ -826,6 +964,9 @@ async fn run_chat_turn(mut ctx: TurnTaskContext) -> ResponseResult<()> {
             prompt_content.push_str(attachment_str);
         }
     } else {
+        if pending_cancel_notice {
+            let _ = writeln!(prompt_content, "[系统提示: {PENDING_CANCEL_NOTICE}]");
+        }
         if let Some(ref reply_ctx) = reply_context {
             prompt_content.push_str(reply_ctx);
             prompt_content.push_str("\n\n");
@@ -839,7 +980,13 @@ async fn run_chat_turn(mut ctx: TurnTaskContext) -> ResponseResult<()> {
     }
 
     let input_prompt = prompt_content.trim().to_string();
-    if input_prompt.is_empty() || ctx.turn_cancel.is_cancelled() {
+    if input_prompt.is_empty()
+        || ctx.turn_cancel.is_cancelled()
+        || !ctx
+            .session_mgr
+            .is_generation_current(chat_id, ctx.generation)
+            .await
+    {
         return Ok(());
     }
 
@@ -874,10 +1021,14 @@ async fn run_chat_turn(mut ctx: TurnTaskContext) -> ResponseResult<()> {
             biased;
             slot = &mut slot_fut => match slot {
                 Some(guard) => guard,
-                None => return Ok(()),
+                None => {
+                    cleanup_cancelled_messages(&ctx.bot, target_chat, &[], Some(&mut initial_placeholder)).await;
+                    return Ok(());
+                }
             },
             _ = tokio::time::sleep(Duration::from_millis(SLOT_WAIT_NOTICE_DELAY_MS)) => {
                 if ctx.turn_cancel.is_cancelled() {
+                    cleanup_cancelled_messages(&ctx.bot, target_chat, &[], Some(&mut initial_placeholder)).await;
                     return Ok(());
                 }
                 if let Some(ph_id) = initial_placeholder.resolve(&ctx.turn_cancel).await
@@ -895,23 +1046,29 @@ async fn run_chat_turn(mut ctx: TurnTaskContext) -> ResponseResult<()> {
                 }
                 match slot_fut.await {
                     Some(guard) => guard,
-                    None => return Ok(()),
+                    None => {
+                        cleanup_cancelled_messages(&ctx.bot, target_chat, &[], Some(&mut initial_placeholder)).await;
+                        return Ok(());
+                    }
                 }
             }
         }
     };
     let queue_wait_ms = u64::try_from(slot_wait_start.elapsed().as_millis()).unwrap_or(u64::MAX);
-    if ctx.turn_cancel.is_cancelled() {
+    if ctx.turn_cancel.is_cancelled()
+        || !ctx
+            .session_mgr
+            .is_generation_current(chat_id, ctx.generation)
+            .await
+    {
+        drop(exec_slot);
+        cleanup_cancelled_messages(&ctx.bot, target_chat, &[], Some(&mut initial_placeholder)).await;
         return Ok(());
     }
 
     let (stream_tx, stream_rx) = mpsc::channel::<StreamEvent>(1000);
     let (pid_tx, pid_rx) = tokio::sync::oneshot::channel::<u32>();
 
-    let is_compact_turn = input_prompt
-        .split_whitespace()
-        .next()
-        .is_some_and(|tok| tok.eq_ignore_ascii_case("/compact"));
     let backend = ctx.config.executor_backend_enum();
     let effective_use_acp = will_use_acp(backend, ctx.force_card_schema, ctx.session.remote_agent);
     // Match widget intent ONLY on user text (never `reply_context`), and skip `WIDGET_PROMPT_GUIDE`
@@ -926,6 +1083,15 @@ async fn run_chat_turn(mut ctx: TurnTaskContext) -> ResponseResult<()> {
         } else {
             resolve_telegram_turn_system_prompt(&ctx.session, wants_widget_guide, effective_use_acp)
         };
+    let fallback_system_prompt =
+        if !ctx.raw_slash_command && !is_compact_turn && effective_system_prompt.is_empty() {
+            Some(build_telegram_system_prompt(
+                &ctx.session.system_prompt,
+                wants_widget_guide,
+            ))
+        } else {
+            None
+        };
     let turn_start = std::time::Instant::now();
     let deny_paths = crate::executor::default_sensitive_deny_paths();
     let settings_json = crate::executor::build_session_settings_json(
@@ -934,7 +1100,9 @@ async fn run_chat_turn(mut ctx: TurnTaskContext) -> ResponseResult<()> {
         ctx.session.orchestrator_executor.as_deref(),
         &deny_paths,
     );
-    let disable_slash_commands = !ctx.raw_slash_command && !starts_with_slash;
+    // Keep slash commands enabled on normal turns so warm persistent workers are reused seamlessly
+    // by background `/compact` and native slash skills without cold-spawning.
+    let disable_slash_commands = false;
     let auto_compact_override_tokens = (ctx.config.auto_compact_threshold_tokens > 0)
         .then(|| {
             crate::compaction::effective_compact_threshold(
@@ -974,8 +1142,9 @@ async fn run_chat_turn(mut ctx: TurnTaskContext) -> ResponseResult<()> {
         }
     });
 
-    let exec_future = AgyExecutor::run_prompt_streaming(
+    let exec_future = AgyExecutor::run_prompt_streaming_with_fallback(
         params,
+        fallback_system_prompt.as_deref(),
         stream_tx,
         Some(pid_tx),
         ctx.config.idle_timeout_secs,
@@ -985,21 +1154,25 @@ async fn run_chat_turn(mut ctx: TurnTaskContext) -> ResponseResult<()> {
     tokio::pin!(exec_future);
 
     let turn_cancel_exec = ctx.turn_cancel.clone();
-    let daemon_cancel_exec = ctx.daemon_cancel.clone();
+    let daemon_cancel_exec = ctx.runtime.cancel.clone();
     let exec_with_cancel = async {
+        let mut slot_opt = Some(exec_slot);
         tokio::select! {
             biased;
-            res = &mut exec_future => Some(res),
+            res = &mut exec_future => (Some(res), slot_opt),
             _ = turn_cancel_exec.cancelled() => {
+                // Release `exec_slot` immediately when interrupted so a replacing Turn 2 is never
+                // stalled behind Turn 1's 6s SIGINT transcript-flush grace window.
+                drop(slot_opt.take());
                 if daemon_cancel_exec.is_cancelled() {
-                    None
+                    (None, None)
                 } else {
                     // Allow agy up to 6s after SIGINT from `cancel_task` to flush transcript.jsonl.
                     tokio::select! {
                         biased;
-                        res = &mut exec_future => Some(res),
-                        _ = daemon_cancel_exec.cancelled() => None,
-                        _ = tokio::time::sleep(Duration::from_secs(INTERRUPT_GRACE_SECS)) => None,
+                        res = &mut exec_future => (Some(res), None),
+                        _ = daemon_cancel_exec.cancelled() => (None, None),
+                        _ = tokio::time::sleep(Duration::from_secs(INTERRUPT_GRACE_SECS)) => (None, None),
                     }
                 }
             }
@@ -1017,17 +1190,24 @@ async fn run_chat_turn(mut ctx: TurnTaskContext) -> ResponseResult<()> {
             show_typing: true,
             overwrite_on_result: true,
             break_on_turn_complete: false,
-            session_guard: None,
+            detached_guard: None,
             turn_cancel: &ctx.turn_cancel,
         },
         InitialStreamSeed::default(),
     ));
 
-    let (exec_opt, render_outcome) = tokio::join!(exec_with_cancel, render_fut);
+    let ((exec_opt, exec_slot_opt), mut render_outcome) = tokio::join!(exec_with_cancel, render_fut);
     pid_task.abort();
 
     let Some(exec_result) = exec_opt else {
-        drop(exec_slot);
+        drop(exec_slot_opt);
+        cleanup_cancelled_messages(
+            &ctx.bot,
+            target_chat,
+            &render_outcome.msg_ids,
+            Some(&mut render_outcome.placeholder),
+        )
+        .await;
         info!(
             chat_id,
             generation = ctx.generation,
@@ -1040,11 +1220,11 @@ async fn run_chat_turn(mut ctx: TurnTaskContext) -> ResponseResult<()> {
         Ok(res) => {
             let is_detached = res.detached;
             if is_detached {
-                if let Some(permit) = exec_slot.into_permit() {
+                if let Some(permit) = exec_slot_opt.and_then(|s| s.into_permit()) {
                     crate::executor::attach_detached_permit(chat_id, permit);
                 }
             } else {
-                drop(exec_slot);
+                drop(exec_slot_opt);
             }
             let conversation_reset = res.conversation_reset;
             let saw_checkpoint = res.saw_checkpoint;
@@ -1106,6 +1286,13 @@ async fn run_chat_turn(mut ctx: TurnTaskContext) -> ResponseResult<()> {
             ctx.turn_guard.disarm();
 
             let Some(mut post_session) = post_session_opt else {
+                cleanup_cancelled_messages(
+                    &ctx.bot,
+                    target_chat,
+                    &render_outcome.msg_ids,
+                    Some(&mut render_outcome.placeholder),
+                )
+                .await;
                 info!(
                     chat_id,
                     generation = ctx.generation,
@@ -1126,6 +1313,14 @@ async fn run_chat_turn(mut ctx: TurnTaskContext) -> ResponseResult<()> {
                 post_session = reset_sess;
             }
             if ctx.turn_cancel.is_cancelled() {
+                cleanup_cancelled_messages(
+                    &ctx.bot,
+                    target_chat,
+                    &render_outcome.msg_ids,
+                    Some(&mut render_outcome.placeholder),
+                )
+                .await;
+                ctx.session_mgr.set_pending_cancel_notice(chat_id, true).await;
                 info!(
                     chat_id,
                     generation = ctx.generation,
@@ -1220,7 +1415,7 @@ async fn run_chat_turn(mut ctx: TurnTaskContext) -> ResponseResult<()> {
             let formatted_html = TelegramFormatter::to_telegram_html(display_output.as_ref());
             let chunks = TelegramFormatter::split_html_chunks(&formatted_html, TELEGRAM_TEXT_LIMIT);
 
-            // Spawn TTS without cloning when voice is disabled.
+            // Spawn TTS without cloning when voice is disabled, respecting turn cancellation.
             if ctx.should_send_voice
                 && let Some(ref api_key) = ctx.config.fish_api_key
                 && !cleaned_output.trim().is_empty()
@@ -1233,7 +1428,11 @@ async fn run_chat_turn(mut ctx: TurnTaskContext) -> ResponseResult<()> {
                     .clone()
                     .or_else(|| ctx.config.fish_reference_id.clone());
                 let voice_text = cleaned_output.to_string();
+                let tts_cancel = ctx.turn_cancel.clone();
                 tokio::spawn(async move {
+                    if tts_cancel.is_cancelled() {
+                        return;
+                    }
                     info!(chat_id = target_chat.0, "generating TTS voice reply");
                     if let Err(err) = bot_voice
                         .send_chat_action(target_chat, teloxide::types::ChatAction::RecordVoice)
@@ -1241,14 +1440,20 @@ async fn run_chat_turn(mut ctx: TurnTaskContext) -> ResponseResult<()> {
                     {
                         log_telegram_err(target_chat.0, "send_record_voice_action", err);
                     }
-                    match crate::tts::generate_speech_bytes(
-                        &voice_text,
-                        &api_key_cloned,
-                        ref_id.as_deref(),
-                        crate::tts::TtsFormat::Opus.as_str(),
-                    )
-                    .await
-                    {
+                    let tts_res = tokio::select! {
+                        biased;
+                        () = tts_cancel.cancelled() => return,
+                        res = crate::tts::generate_speech_bytes(
+                            &voice_text,
+                            &api_key_cloned,
+                            ref_id.as_deref(),
+                            crate::tts::TtsFormat::Opus.as_str(),
+                        ) => res,
+                    };
+                    if tts_cancel.is_cancelled() {
+                        return;
+                    }
+                    match tts_res {
                         Ok(audio_bytes) => {
                             info!(
                                 chat_id = target_chat.0,
@@ -1316,10 +1521,20 @@ async fn run_chat_turn(mut ctx: TurnTaskContext) -> ResponseResult<()> {
                 .await;
             }
 
-            media::deliver_resolved_artifacts(&ctx.bot, target_chat, &explicit_artifacts).await;
+            media::deliver_resolved_artifacts(
+                &ctx.bot,
+                target_chat,
+                &explicit_artifacts,
+                &ctx.turn_cancel,
+            )
+            .await;
 
             if is_detached && !ctx.turn_cancel.is_cancelled() {
-                Box::pin(stream_detached_followups(FollowupStreamParams {
+                // Spawn detached follow-ups OUTSIDE `runtime.turns` with a dedicated child of
+                // `runtime.cancel` so a subsequent user Turn 2 never kills the detached stream
+                // or untracks its live PID (cancelled only by `/cancel`, `/new`, `/resume`, or shutdown).
+                let detached_cancel = ctx.runtime.cancel.child_token();
+                let followup_params = FollowupStreamParams {
                     bot: ctx.bot,
                     config: ctx.config,
                     chat_id: target_chat,
@@ -1330,10 +1545,20 @@ async fn run_chat_turn(mut ctx: TurnTaskContext) -> ResponseResult<()> {
                     conversation_id: resolved_conv_id,
                     session_mgr: ctx.session_mgr,
                     generation: ctx.generation,
+                    conversation_epoch: post_session.conversation_epoch,
                     is_compact_turn,
-                    turn_cancel: ctx.turn_cancel,
-                }))
-                .await;
+                    detached_cancel: detached_cancel.clone(),
+                };
+                ctx.runtime
+                    .spawn_detached_followup(
+                        chat_id,
+                        ctx.generation,
+                        detached_cancel,
+                        async move {
+                            Box::pin(stream_detached_followups(followup_params)).await;
+                        },
+                    )
+                    .await;
             } else if !ctx.turn_cancel.is_cancelled() {
                 crate::compaction::maybe_schedule_background_compact(
                     ctx.session_mgr.clone(),
@@ -1347,7 +1572,27 @@ async fn run_chat_turn(mut ctx: TurnTaskContext) -> ResponseResult<()> {
             }
         }
         Err(err) => {
-            drop(exec_slot);
+            drop(exec_slot_opt);
+            if ctx.turn_cancel.is_cancelled()
+                || !ctx
+                    .session_mgr
+                    .is_generation_current(chat_id, ctx.generation)
+                    .await
+            {
+                cleanup_cancelled_messages(
+                    &ctx.bot,
+                    target_chat,
+                    &render_outcome.msg_ids,
+                    Some(&mut render_outcome.placeholder),
+                )
+                .await;
+                info!(
+                    chat_id,
+                    generation = ctx.generation,
+                    "suppressing execution error for cancelled or superseded turn"
+                );
+                return Ok(());
+            }
             error!(chat_id, error = ?err, "agy execution error");
             let error_html = format!(
                 "❌ <b>执行失败:</b>\n<pre><code>{}</code></pre>",
@@ -1389,13 +1634,14 @@ struct StreamRenderOptions<'a> {
     show_typing: bool,
     overwrite_on_result: bool,
     break_on_turn_complete: bool,
-    session_guard: Option<(&'a SessionManager, u64)>,
+    detached_guard: Option<(&'a SessionManager, u64, u64)>,
     turn_cancel: &'a CancellationToken,
 }
 
 struct StreamRenderOutcome {
     stream_rx: mpsc::Receiver<StreamEvent>,
     msg_ids: Vec<MessageId>,
+    placeholder: PlaceholderState,
     last_rendered_html: String,
     accumulated_text: String,
     error_msg: Option<String>,
@@ -1403,6 +1649,70 @@ struct StreamRenderOutcome {
     saw_checkpoint: bool,
     result_context_tokens: Option<u64>,
     result_status: Option<String>,
+}
+
+/// Finds the largest top-level blank-line boundary inside `active_md` (outside any fenced code or
+/// widget block) suitable for freezing a sealed streaming rollover message without splitting a
+/// fence or re-rendering the entire document from byte 0 on every subsequent tick.
+#[must_use]
+fn find_safe_md_seal_split(active_md: &str) -> Option<usize> {
+    if active_md.len() <= STREAM_SEAL_MIN_BYTES {
+        return None;
+    }
+
+    let mut active_fence: Option<(u8, usize)> = None;
+    let mut offset = 0usize;
+    let mut best: Option<usize> = None;
+
+    for segment in active_md.split_inclusive('\n') {
+        let line = segment.trim_end_matches(['\r', '\n']);
+        let bytes = line.as_bytes();
+        let mut i = 0usize;
+        while i < bytes.len() && i < 3 && bytes[i] == b' ' {
+            i += 1;
+        }
+
+        if let Some((f_char, f_len)) = active_fence {
+            let start = i;
+            while i < bytes.len() && bytes[i] == f_char {
+                i += 1;
+            }
+            if i - start >= f_len && line[i..].trim().is_empty() {
+                active_fence = None;
+            }
+        } else if let Some(&ch) = bytes.get(i)
+            && (ch == b'`' || ch == b'~')
+        {
+            let start = i;
+            while i < bytes.len() && bytes[i] == ch {
+                i += 1;
+            }
+            let len = i - start;
+            let info = line[i..].trim();
+            if len >= 3 && (ch != b'`' || !info.contains('`')) {
+                active_fence = Some((ch, len));
+            }
+        }
+
+        offset += segment.len();
+        if active_fence.is_none()
+            && line.trim().is_empty()
+            && offset >= STREAM_SEAL_MIN_BYTES
+            && offset < active_md.len()
+        {
+            if offset <= STREAM_SEAL_TARGET_BYTES {
+                best = Some(offset);
+            } else if best.is_some() {
+                break;
+            } else {
+                // First blank line exceeds target bytes; let the caller check rendered UTF-16 length.
+                best = Some(offset);
+                break;
+            }
+        }
+    }
+
+    best
 }
 
 struct DraftSectionCache {
@@ -1428,14 +1738,7 @@ impl DraftSectionCache {
         }
     }
 
-    fn render_draft(
-        &mut self,
-        state: &StreamBuffers,
-        placeholder_html: &str,
-        draft_buf: &mut String,
-    ) {
-        draft_buf.clear();
-
+    fn render_headers(&mut self, state: &StreamBuffers, draft_buf: &mut String) {
         if state.checkpoint_noted {
             draft_buf.push_str("🗜️ <i>已自动压缩上下文</i>\n\n");
         }
@@ -1480,13 +1783,7 @@ impl DraftSectionCache {
                 self.cached_thinking_html =
                     TelegramFormatter::format_thinking(&state.last_thinking);
                 self.thinking_dirty = false;
-                if state
-                    .last_thinking
-                    .trim()
-                    .chars()
-                    .nth(MAX_STREAM_THINKING_CHARS)
-                    .is_some()
-                {
+                if state.thinking_char_count >= MAX_STREAM_THINKING_CHARS {
                     self.thinking_capped = true;
                 }
             }
@@ -1500,17 +1797,34 @@ impl DraftSectionCache {
                 text::escape_html(err)
             );
         }
+    }
 
-        if !state.accumulated_text.is_empty() {
+    fn render_draft(
+        &mut self,
+        state: &StreamBuffers,
+        active_text: &str,
+        include_headers: bool,
+        placeholder_html: &str,
+        draft_buf: &mut String,
+    ) {
+        draft_buf.clear();
+
+        if include_headers {
+            self.render_headers(state, draft_buf);
+        } else {
+            draft_buf.push_str("<i>(continued)</i>\n\n");
+        }
+
+        if !active_text.is_empty() {
             if self.text_dirty {
-                let draft_md = strip_widget_fences_for_streaming_draft(&state.accumulated_text);
+                let draft_md = strip_widget_fences_for_streaming_draft(active_text);
                 self.cached_text_html = TelegramFormatter::to_telegram_html(draft_md.as_ref());
                 self.text_dirty = false;
             }
             if !self.cached_text_html.is_empty() {
                 draft_buf.push_str(&self.cached_text_html);
             }
-        } else if !draft_buf.is_empty() && state.error_msg.is_none() {
+        } else if include_headers && !draft_buf.is_empty() && state.error_msg.is_none() {
             if !state.last_thinking.is_empty() {
                 draft_buf.push_str("⏳ <i>正在推理并组织回复...</i>");
             } else {
@@ -1527,14 +1841,41 @@ impl DraftSectionCache {
 #[derive(Default)]
 struct StreamBuffers {
     accumulated_text: String,
+    text_truncated: bool,
     last_tool_call: String,
     last_tool_summary: String,
     tool_count: usize,
     last_thinking: String,
+    thinking_char_count: usize,
     checkpoint_noted: bool,
     last_subagent_update: String,
     last_tool_error: Option<(String, String)>,
     error_msg: Option<String>,
+}
+
+impl StreamBuffers {
+    fn push_text_delta(&mut self, delta: &str) -> bool {
+        if self.text_truncated {
+            return false;
+        }
+        let remaining = MAX_STREAM_ACCUMULATED_BYTES.saturating_sub(self.accumulated_text.len());
+        if delta.len() <= remaining {
+            self.accumulated_text.push_str(delta);
+            true
+        } else {
+            let mut cut = remaining;
+            while cut > 0 && !delta.is_char_boundary(cut) {
+                cut -= 1;
+            }
+            if cut > 0 {
+                self.accumulated_text.push_str(&delta[..cut]);
+            }
+            self.accumulated_text
+                .push_str("\n\n…*(输出内容过长，流式预览已截断)*");
+            self.text_truncated = true;
+            true
+        }
+    }
 }
 
 /// Shared single `tokio::select!` (`biased;`) stream ingestion and Telegram draft renderer used
@@ -1547,12 +1888,15 @@ async fn stream_and_render_turn(
     seed: InitialStreamSeed,
 ) -> StreamRenderOutcome {
     let tool_count = usize::from(!seed.last_tool_call.is_empty());
+    let thinking_char_count = seed.last_thinking.chars().count();
     let mut state = StreamBuffers {
         accumulated_text: seed.accumulated_text,
+        text_truncated: false,
         last_tool_call: seed.last_tool_call,
         last_tool_summary: seed.last_tool_summary,
         tool_count,
         last_thinking: seed.last_thinking,
+        thinking_char_count,
         checkpoint_noted: seed.checkpoint_noted,
         last_subagent_update: seed.last_subagent_update,
         last_tool_error: seed.last_tool_error,
@@ -1570,6 +1914,8 @@ async fn stream_and_render_turn(
     if let PlaceholderState::Ready(id) = &placeholder {
         msg_ids.push(*id);
     }
+    let mut sealed_msg_count = 0usize;
+    let mut sealed_md_offset = 0usize;
     let mut last_rendered_idx: Option<usize> = None;
     let mut last_rendered_html = String::new();
     let mut draft_buf = String::with_capacity(2048);
@@ -1607,34 +1953,34 @@ async fn stream_and_render_turn(
                 match maybe_ev {
                     Some(StreamEvent::Init { .. }) => {}
                     Some(StreamEvent::TextDelta(delta)) => {
-                        state.accumulated_text.push_str(&delta);
-                        cache.text_dirty = true;
-                        is_dirty = true;
+                        if state.push_text_delta(&delta) {
+                            cache.text_dirty = true;
+                            is_dirty = true;
+                        }
                     }
                     Some(StreamEvent::ThinkingDelta(thinking)) => {
                         if !cache.thinking_capped {
                             let remaining = MAX_STREAM_THINKING_BYTES
                                 .saturating_sub(state.last_thinking.len());
                             if remaining > 0 {
-                                if thinking.len() <= remaining {
-                                    state.last_thinking.push_str(&thinking);
+                                let slice = if thinking.len() <= remaining {
+                                    thinking.as_str()
                                 } else {
                                     let mut cut = remaining;
                                     while cut > 0 && !thinking.is_char_boundary(cut) {
                                         cut -= 1;
                                     }
-                                    state.last_thinking.push_str(&thinking[..cut]);
-                                }
+                                    &thinking[..cut]
+                                };
+                                state.last_thinking.push_str(slice);
+                                state.thinking_char_count = state
+                                    .thinking_char_count
+                                    .saturating_add(slice.chars().count());
                                 cache.thinking_dirty = true;
                                 is_dirty = true;
                             }
                             if state.last_thinking.len() >= MAX_STREAM_THINKING_BYTES
-                                || state
-                                    .last_thinking
-                                    .trim()
-                                    .chars()
-                                    .nth(MAX_STREAM_THINKING_CHARS)
-                                    .is_some()
+                                || state.thinking_char_count >= MAX_STREAM_THINKING_CHARS
                             {
                                 cache.thinking_capped = true;
                             }
@@ -1678,6 +2024,11 @@ async fn stream_and_render_turn(
                     Some(StreamEvent::TurnComplete { text }) => {
                         if !text.is_empty() {
                             state.accumulated_text = text;
+                            state.text_truncated = false;
+                            if sealed_md_offset > state.accumulated_text.len() {
+                                sealed_md_offset = 0;
+                                sealed_msg_count = 0;
+                            }
                             cache.text_dirty = true;
                         }
                         if opts.break_on_turn_complete {
@@ -1735,10 +2086,13 @@ async fn stream_and_render_turn(
                 }
             }
             _ = &mut render_sleep, if is_dirty => {
-                if let Some((mgr, turn_gen)) = opts.session_guard
-                    && !mgr.is_generation_current(chat_id.0, turn_gen).await {
-                        break;
-                    }
+                if let Some((mgr, turn_gen, conv_epoch)) = opts.detached_guard
+                    && !mgr
+                        .is_detached_turn_active(chat_id.0, turn_gen, conv_epoch)
+                        .await
+                {
+                    break;
+                }
 
                 if msg_ids.is_empty()
                     && let Some(ph_id) = placeholder.resolve(opts.turn_cancel).await
@@ -1749,22 +2103,144 @@ async fn stream_and_render_turn(
                     break;
                 }
 
-                cache.render_draft(&state, opts.placeholder_html, &mut draft_buf);
+                let active_md = state
+                    .accumulated_text
+                    .get(sealed_md_offset..)
+                    .unwrap_or(&state.accumulated_text);
+                let include_headers = sealed_msg_count == 0;
+                cache.render_draft(
+                    &state,
+                    active_md,
+                    include_headers,
+                    opts.placeholder_html,
+                    &mut draft_buf,
+                );
 
-                let balanced_draft = TelegramFormatter::balance_streaming_html(&draft_buf);
-                let chunks = TelegramFormatter::split_html_chunks(&balanced_draft, TELEGRAM_TEXT_LIMIT);
-                let visible_utf16 = TelegramFormatter::visible_utf16_len(&balanced_draft);
-                let paced_interval =
-                    compute_next_edit_interval(current_interval, visible_utf16, chunks.len());
+                let (mut chunks, mut visible_utf16) = {
+                    let balanced_draft = TelegramFormatter::balance_streaming_html(&draft_buf);
+                    TelegramFormatter::split_html_chunks_with_visible_len(
+                        &balanced_draft,
+                        TELEGRAM_TEXT_LIMIT,
+                    )
+                };
+
+                // Freeze sealed rollover chunks at a safe top-level Markdown paragraph boundary
+                // when the active tail overflows 1 message, avoiding O(N^2) re-rendering from byte 0.
+                let mut rollover_retry_after = None;
+                if chunks.len() > 1
+                    && msg_ids.len() == sealed_msg_count + 1
+                    && let Some(split_rel) = find_safe_md_seal_split(active_md)
+                {
+                    let prefix_md = &active_md[..split_rel];
+                    let mut prefix_buf = String::with_capacity(prefix_md.len() + 256);
+                    if include_headers {
+                        cache.render_headers(&state, &mut prefix_buf);
+                    } else {
+                        prefix_buf.push_str("<i>(continued)</i>\n\n");
+                    }
+                    let stripped_prefix = strip_widget_fences_for_streaming_draft(prefix_md);
+                    prefix_buf.push_str(&TelegramFormatter::to_telegram_html(
+                        stripped_prefix.as_ref(),
+                    ));
+                    prefix_buf.push_str("\n\n<i>(continues...)</i>");
+                    let sealed_html = TelegramFormatter::balance_streaming_html(&prefix_buf);
+                    if sealed_html.len() <= TELEGRAM_TEXT_LIMIT * 4
+                        && TelegramFormatter::visible_utf16_len(&sealed_html) <= TELEGRAM_TEXT_LIMIT
+                    {
+                        let active_id = msg_ids[sealed_msg_count];
+                        let mut sealed_ok = false;
+                        match bot
+                            .edit_message_text(chat_id, active_id, sealed_html.as_ref())
+                            .parse_mode(ParseMode::Html)
+                            .await
+                        {
+                            Ok(_) => {
+                                sealed_ok = true;
+                                last_edit_at = Some(tokio::time::Instant::now());
+                            }
+                            Err(err) if is_message_not_modified_err(&err) => {
+                                sealed_ok = true;
+                            }
+                            Err(teloxide::RequestError::RetryAfter(secs)) => {
+                                consecutive_ok_edits = 0;
+                                current_interval =
+                                    (current_interval * 2).min(max_adaptive_interval);
+                                rollover_retry_after = Some(
+                                    Duration::from_secs(u64::from(secs.seconds()) + 1)
+                                        .max(current_interval),
+                                );
+                            }
+                            Err(err) if is_html_entity_api_error(&err) => {
+                                log_telegram_err(chat_id.0, "freeze_seal_edit_html", err);
+                                let plain_parts = html_chunk_to_plain_fallback(&sealed_html);
+                                if let Some(first_plain) = plain_parts.first() {
+                                    let _ = bot
+                                        .edit_message_text(chat_id, active_id, first_plain)
+                                        .await;
+                                }
+                                sealed_ok = true;
+                                last_edit_at = Some(tokio::time::Instant::now());
+                            }
+                            Err(err) => {
+                                log_telegram_err(chat_id.0, "freeze_seal_edit", err);
+                            }
+                        }
+
+                        if sealed_ok {
+                            last_rendered_idx = Some(sealed_msg_count);
+                            last_rendered_html.clear();
+                            last_rendered_html.push_str(&sealed_html);
+                            sealed_md_offset += split_rel;
+                            sealed_msg_count += 1;
+                            cache.text_dirty = true;
+                            let next_active_md = state
+                                .accumulated_text
+                                .get(sealed_md_offset..)
+                                .unwrap_or("");
+                            cache.render_draft(
+                                &state,
+                                next_active_md,
+                                false,
+                                opts.placeholder_html,
+                                &mut draft_buf,
+                            );
+                            let (next_chunks, next_vis) = {
+                                let next_balanced =
+                                    TelegramFormatter::balance_streaming_html(&draft_buf);
+                                TelegramFormatter::split_html_chunks_with_visible_len(
+                                    &next_balanced,
+                                    TELEGRAM_TEXT_LIMIT,
+                                )
+                            };
+                            chunks = next_chunks;
+                            visible_utf16 = next_vis;
+                        }
+                    }
+                }
+
+                if let Some(wait) = rollover_retry_after {
+                    let until = tokio::time::Instant::now() + wait;
+                    backoff_until = Some(until);
+                    render_sleep.as_mut().reset(until);
+                    continue;
+                }
+
+                let paced_interval = compute_next_edit_interval(
+                    current_interval,
+                    visible_utf16,
+                    sealed_msg_count + chunks.len(),
+                );
 
                 // Multi-message rollover: seal earlier chunks and send each new chunk directly
                 // (eliminating the `<i>(续)...</i>` send + immediate edit double-call flicker).
-                let mut rollover_retry_after = None;
-                while chunks.len() > msg_ids.len() {
-                    if let Some(&active_id) = msg_ids.last() {
-                        let sealed_idx = msg_ids.len() - 1;
-                        let completed_chunk = &chunks[sealed_idx];
-                        if last_rendered_idx != Some(sealed_idx)
+                while sealed_msg_count + chunks.len() > msg_ids.len() {
+                    if msg_ids.len() > sealed_msg_count
+                        && let Some(&active_id) = msg_ids.last()
+                    {
+                        let sealed_msg_idx = msg_ids.len() - 1;
+                        let sealed_chunk_idx = sealed_msg_idx - sealed_msg_count;
+                        let completed_chunk = &chunks[sealed_chunk_idx];
+                        if last_rendered_idx != Some(sealed_msg_idx)
                             || completed_chunk != &last_rendered_html
                         {
                             match bot
@@ -1773,12 +2249,12 @@ async fn stream_and_render_turn(
                                 .await
                             {
                                 Ok(_) => {
-                                    last_rendered_idx = Some(sealed_idx);
+                                    last_rendered_idx = Some(sealed_msg_idx);
                                     last_rendered_html.clone_from(completed_chunk);
                                     last_edit_at = Some(tokio::time::Instant::now());
                                 }
                                 Err(err) if is_message_not_modified_err(&err) => {
-                                    last_rendered_idx = Some(sealed_idx);
+                                    last_rendered_idx = Some(sealed_msg_idx);
                                     last_rendered_html.clone_from(completed_chunk);
                                 }
                                 Err(teloxide::RequestError::RetryAfter(secs)) => {
@@ -1799,7 +2275,7 @@ async fn stream_and_render_turn(
                                             .edit_message_text(chat_id, active_id, first_plain)
                                             .await;
                                     }
-                                    last_rendered_idx = Some(sealed_idx);
+                                    last_rendered_idx = Some(sealed_msg_idx);
                                     last_rendered_html.clone_from(completed_chunk);
                                     last_edit_at = Some(tokio::time::Instant::now());
                                 }
@@ -1810,8 +2286,9 @@ async fn stream_and_render_turn(
                         }
                     }
 
-                    let next_idx = msg_ids.len();
-                    let next_chunk = &chunks[next_idx];
+                    let next_msg_idx = msg_ids.len();
+                    let next_chunk_idx = next_msg_idx - sealed_msg_count;
+                    let next_chunk = &chunks[next_chunk_idx];
                     match bot
                         .send_message(chat_id, next_chunk)
                         .parse_mode(ParseMode::Html)
@@ -1819,7 +2296,7 @@ async fn stream_and_render_turn(
                     {
                         Ok(new_msg) => {
                             msg_ids.push(new_msg.id);
-                            last_rendered_idx = Some(next_idx);
+                            last_rendered_idx = Some(next_msg_idx);
                             last_rendered_html.clone_from(next_chunk);
                             backoff_until = None;
                             has_rendered_once = true;
@@ -1849,7 +2326,7 @@ async fn stream_and_render_turn(
                             match bot.send_message(chat_id, fallback_text).await {
                                 Ok(new_msg) => {
                                     msg_ids.push(new_msg.id);
-                                    last_rendered_idx = Some(next_idx);
+                                    last_rendered_idx = Some(next_msg_idx);
                                     last_rendered_html.clone_from(next_chunk);
                                     backoff_until = None;
                                     has_rendered_once = true;
@@ -1875,20 +2352,22 @@ async fn stream_and_render_turn(
                     continue;
                 }
 
-                if !chunks.is_empty() && !msg_ids.is_empty() {
+                let active_slots = msg_ids.len().saturating_sub(sealed_msg_count);
+                if !chunks.is_empty() && active_slots > 0 {
                     // Clamp to `chunks.len() - 1` so shrinking drafts (e.g. closed widget fences)
                     // continue updating smoothly instead of stalling until final delivery.
-                    let active_idx = (chunks.len() - 1).min(msg_ids.len() - 1);
-                    let active_msg_id = msg_ids[active_idx];
-                    let active_chunk = &chunks[active_idx];
-                    if last_rendered_idx != Some(active_idx) || active_chunk != &last_rendered_html {
+                    let active_chunk_idx = (chunks.len() - 1).min(active_slots - 1);
+                    let active_msg_idx = sealed_msg_count + active_chunk_idx;
+                    let active_msg_id = msg_ids[active_msg_idx];
+                    let active_chunk = &chunks[active_chunk_idx];
+                    if last_rendered_idx != Some(active_msg_idx) || active_chunk != &last_rendered_html {
                         match bot
                             .edit_message_text(chat_id, active_msg_id, active_chunk)
                             .parse_mode(ParseMode::Html)
                             .await
                         {
                             Ok(_) => {
-                                last_rendered_idx = Some(active_idx);
+                                last_rendered_idx = Some(active_msg_idx);
                                 last_rendered_html.clone_from(active_chunk);
                                 backoff_until = None;
                                 has_rendered_once = true;
@@ -1916,7 +2395,7 @@ async fn stream_and_render_turn(
                                 render_sleep.as_mut().reset(until);
                             }
                             Err(err) if is_message_not_modified_err(&err) => {
-                                last_rendered_idx = Some(active_idx);
+                                last_rendered_idx = Some(active_msg_idx);
                                 last_rendered_html.clone_from(active_chunk);
                                 backoff_until = None;
                                 has_rendered_once = true;
@@ -1931,7 +2410,7 @@ async fn stream_and_render_turn(
                                 if let Some(first_plain) = plain_parts.first() {
                                     let _ = bot.edit_message_text(chat_id, active_msg_id, first_plain).await;
                                 }
-                                last_rendered_idx = Some(active_idx);
+                                last_rendered_idx = Some(active_msg_idx);
                                 last_rendered_html.clone_from(active_chunk);
                                 backoff_until = None;
                                 has_rendered_once = true;
@@ -2003,6 +2482,7 @@ async fn stream_and_render_turn(
     StreamRenderOutcome {
         stream_rx,
         msg_ids,
+        placeholder,
         last_rendered_html,
         accumulated_text: state.accumulated_text,
         error_msg: state.error_msg,
@@ -2410,8 +2890,9 @@ struct FollowupStreamParams {
     conversation_id: Option<String>,
     session_mgr: Arc<SessionManager>,
     generation: u64,
+    conversation_epoch: u64,
     is_compact_turn: bool,
-    turn_cancel: CancellationToken,
+    detached_cancel: CancellationToken,
 }
 
 async fn stream_detached_followups(params: FollowupStreamParams) {
@@ -2426,8 +2907,9 @@ async fn stream_detached_followups(params: FollowupStreamParams) {
         mut conversation_id,
         session_mgr,
         generation,
+        conversation_epoch,
         is_compact_turn,
-        turn_cancel,
+        detached_cancel,
     } = params;
     let mut any_followup_checkpoint = false;
 
@@ -2445,7 +2927,7 @@ async fn stream_detached_followups(params: FollowupStreamParams) {
         loop {
             let ev = tokio::select! {
                 biased;
-                _ = turn_cancel.cancelled() => {
+                _ = detached_cancel.cancelled() => {
                     session_mgr.clear_detached_pid(chat_id.0, generation).await;
                     return;
                 }
@@ -2562,13 +3044,15 @@ async fn stream_detached_followups(params: FollowupStreamParams) {
         }
 
         if !session_mgr
-            .is_generation_current(chat_id.0, generation)
+            .is_detached_turn_active(chat_id.0, generation, conversation_epoch)
             .await
-            || turn_cancel.is_cancelled()
+            || detached_cancel.is_cancelled()
         {
             info!(
                 chat_id = chat_id.0,
-                generation, "detached turn superseded, stopping follow-up stream"
+                generation,
+                conversation_epoch,
+                "detached turn explicitly cancelled or conversation switched; stopping follow-up stream"
             );
             session_mgr.clear_detached_pid(chat_id.0, generation).await;
             return;
@@ -2621,8 +3105,8 @@ async fn stream_detached_followups(params: FollowupStreamParams) {
                         show_typing: false,
                         overwrite_on_result: false,
                         break_on_turn_complete: true,
-                        session_guard: Some((&session_mgr, generation)),
-                        turn_cancel: &turn_cancel,
+                        detached_guard: Some((&session_mgr, generation, conversation_epoch)),
+                        turn_cancel: &detached_cancel,
                     },
                     seed,
                 ))
@@ -2666,10 +3150,11 @@ async fn stream_detached_followups(params: FollowupStreamParams) {
         }
 
         if !session_mgr
-            .is_generation_current(chat_id.0, generation)
+            .is_detached_turn_active(chat_id.0, generation, conversation_epoch)
             .await
-            || turn_cancel.is_cancelled()
+            || detached_cancel.is_cancelled()
         {
+            cleanup_cancelled_messages(&bot, chat_id, &msg_ids, None).await;
             session_mgr.clear_detached_pid(chat_id.0, generation).await;
             return;
         }
@@ -2686,7 +3171,7 @@ async fn stream_detached_followups(params: FollowupStreamParams) {
                     &msg_ids,
                     &last_rendered_html,
                     &err_chunks,
-                    &turn_cancel,
+                    &detached_cancel,
                 )
                 .await;
             } else {
@@ -2697,7 +3182,7 @@ async fn stream_detached_followups(params: FollowupStreamParams) {
                     &msg_ids,
                     &last_rendered_html,
                     &done_chunk,
-                    &turn_cancel,
+                    &detached_cancel,
                 )
                 .await;
             }
@@ -2736,7 +3221,7 @@ async fn stream_detached_followups(params: FollowupStreamParams) {
                     &msg_ids,
                     &last_rendered_html,
                     &done_chunk,
-                    &turn_cancel,
+                    &detached_cancel,
                 )
                 .await;
             } else {
@@ -2746,17 +3231,23 @@ async fn stream_detached_followups(params: FollowupStreamParams) {
                     &msg_ids,
                     &last_rendered_html,
                     &chunks,
-                    &turn_cancel,
+                    &detached_cancel,
                 )
                 .await;
             }
             for w in &ai_widgets {
-                if turn_cancel.is_cancelled() {
+                if detached_cancel.is_cancelled() {
                     break;
                 }
                 widget::deliver_widget_with_fallback(&bot, &config.bot_token, chat_id, w).await;
             }
-            media::deliver_resolved_artifacts(&bot, chat_id, &explicit_artifacts).await;
+            media::deliver_resolved_artifacts(
+                &bot,
+                chat_id,
+                &explicit_artifacts,
+                &detached_cancel,
+            )
+            .await;
         }
 
         if outcome_closed {
@@ -2765,10 +3256,8 @@ async fn stream_detached_followups(params: FollowupStreamParams) {
     }
 
     session_mgr.clear_detached_pid(chat_id.0, generation).await;
-    if !turn_cancel.is_cancelled()
-        && session_mgr
-            .is_generation_current(chat_id.0, generation)
-            .await
+    if !detached_cancel.is_cancelled()
+        && session_mgr.conversation_epoch(chat_id.0).await == conversation_epoch
     {
         let post_session = session_mgr.get_or_create(chat_id.0).await;
         crate::compaction::maybe_schedule_background_compact(
@@ -3048,11 +3537,40 @@ mod tests {
         };
         let mut cache = DraftSectionCache::new(false, false, false);
         let mut draft = String::new();
-        cache.render_draft(&state, "<i>思考中...</i>", &mut draft);
+        cache.render_draft(&state, "", true, "<i>思考中...</i>", &mut draft);
         assert!(draft.contains("🗜️ <i>已自动压缩上下文</i>"));
         assert!(draft.contains("worker-1 scanning &lt;src&gt;"));
         assert!(draft.contains("⚠️ <b>工具异常</b> (<code>run_command</code>)"));
         assert!(draft.contains("exit status 1 &amp; stderr"));
+    }
+
+    #[test]
+    fn find_safe_md_seal_split_respects_code_fences_and_finds_paragraph_boundaries() {
+        let para_a = "A".repeat(1500);
+        let para_b = "B".repeat(1500);
+        let para_c = "C".repeat(1500);
+        let md = format!("{para_a}\n\n{para_b}\n\n{para_c}");
+        let split = find_safe_md_seal_split(&md).expect("expected clean paragraph boundary");
+        assert_eq!(split, para_a.len() + 2 + para_b.len() + 2);
+        assert!(md[..split].ends_with("\n\n"));
+
+        // Blank lines strictly inside a fenced code block must NOT be chosen.
+        let code_only = format!(
+            "```rust\n{}\n\n{}\n```",
+            "x();".repeat(400),
+            "y();".repeat(400)
+        );
+        assert!(find_safe_md_seal_split(&code_only).is_none());
+    }
+
+    #[test]
+    fn stream_buffers_cap_accumulated_text_at_ceiling() {
+        let mut buf = StreamBuffers::default();
+        let big = "a".repeat(MAX_STREAM_ACCUMULATED_BYTES + 1024);
+        assert!(buf.push_text_delta(&big));
+        assert!(buf.text_truncated);
+        assert!(buf.accumulated_text.contains("流式预览已截断"));
+        assert!(!buf.push_text_delta("more data ignored"));
     }
 
     #[test]

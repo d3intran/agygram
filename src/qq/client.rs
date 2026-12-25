@@ -12,7 +12,7 @@ use reqwest::header::{CONTENT_TYPE, RETRY_AFTER};
 use std::borrow::Cow;
 use std::fmt;
 use std::io::Write as _;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, OnceLock, RwLock};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
@@ -47,6 +47,33 @@ const MEDIA_STREAM_CHUNK_BYTES: usize = 48 * 1024;
 pub(crate) const MAX_DIRECT_MEDIA_BYTES: u64 = 5 * 1024 * 1024;
 
 static MSG_SEQ_COUNTER: OnceLock<AtomicU64> = OnceLock::new();
+static DOWNLOAD_TMP_SEQ: AtomicU64 = AtomicU64::new(1);
+static MISSING_REF_IDX_WARN_SECS: AtomicU64 = AtomicU64::new(0);
+
+/// RAII cleanup guard for atomic attachment download temp files so cancellation or panics
+/// never leave partial files behind.
+struct DownloadTempFileGuard {
+    path: PathBuf,
+    armed: bool,
+}
+
+impl DownloadTempFileGuard {
+    fn new(path: PathBuf) -> Self {
+        Self { path, armed: true }
+    }
+
+    fn disarm(&mut self) {
+        self.armed = false;
+    }
+}
+
+impl Drop for DownloadTempFileGuard {
+    fn drop(&mut self) {
+        if self.armed {
+            let _ = std::fs::remove_file(&self.path);
+        }
+    }
+}
 
 /// Routing target for QQ Bot REST API calls.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -574,7 +601,11 @@ impl QqClient {
                             context_label,
                         )));
                     }
-                    if attempt < API_MAX_RETRIES && is_retryable_api_status(resp.status) {
+                    if attempt < API_MAX_RETRIES
+                        && is_retryable_api_status(resp.status)
+                        && (passive_id.is_some()
+                            || resp.status == reqwest::StatusCode::TOO_MANY_REQUESTS)
+                    {
                         let backoff = resp
                             .retry_after
                             .unwrap_or_else(|| API_RETRY_BACKOFF * (attempt as u32 + 1));
@@ -867,6 +898,19 @@ impl QqClient {
                             status,
                             body
                         );
+                    } else if is_content_violation_error(&body) {
+                        warn!(
+                            target = target.kind_label(),
+                            status = %status,
+                            error_body = %body,
+                            "QQ content filter rejected message (40034006); skipping redundant plain-text retry"
+                        );
+                        anyhow::bail!(
+                            "QQ send_message ({}) content violation: HTTP {} - {}",
+                            target.kind_label(),
+                            status,
+                            body
+                        );
                     } else if status == reqwest::StatusCode::TOO_MANY_REQUESTS {
                         warn!(
                             target = target.kind_label(),
@@ -972,9 +1016,23 @@ impl QqClient {
                 anyhow::bail!("QQ attachment is {len} bytes, over the {max_bytes}-byte limit");
             }
 
-            let file = tokio::fs::File::create(dest)
-                .await
-                .with_context(|| format!("Failed to create attachment file {}", dest.display()))?;
+            let dest_name = dest
+                .file_name()
+                .and_then(|n| n.to_str())
+                .unwrap_or("attachment");
+            let seq = DOWNLOAD_TMP_SEQ.fetch_add(1, Ordering::Relaxed);
+            let tmp_path = dest.with_file_name(format!(
+                ".{dest_name}.dl-{}-{seq}.tmp",
+                std::process::id()
+            ));
+            let mut tmp_guard = DownloadTempFileGuard::new(tmp_path.clone());
+
+            let file = tokio::fs::File::create(&tmp_path).await.with_context(|| {
+                format!(
+                    "Failed to create temp attachment file {}",
+                    tmp_path.display()
+                )
+            })?;
             let mut writer = BufWriter::new(file);
             let mut total: u64 = 0;
 
@@ -999,27 +1057,39 @@ impl QqClient {
                         DownloadStreamError::Fatal(
                             anyhow::Error::new(err).context(format!(
                                 "Failed to write attachment to {}",
-                                dest.display()
+                                tmp_path.display()
                             )),
                         )
                     })?;
                     total = next_total;
                 }
                 writer.flush().await.map_err(|err| {
-                    DownloadStreamError::Fatal(
-                        anyhow::Error::new(err)
-                            .context(format!("Failed to flush attachment to {}", dest.display())),
-                    )
+                    DownloadStreamError::Fatal(anyhow::Error::new(err).context(format!(
+                        "Failed to flush attachment to {}",
+                        tmp_path.display()
+                    )))
                 })?;
                 Ok(total)
             }
             .await;
 
             match stream_res {
-                Ok(bytes) => return Ok(bytes),
+                Ok(bytes) => {
+                    drop(writer);
+                    tokio::fs::rename(&tmp_path, dest).await.with_context(|| {
+                        format!(
+                            "Failed to atomically rename downloaded attachment {} -> {}",
+                            tmp_path.display(),
+                            dest.display()
+                        )
+                    })?;
+                    tmp_guard.disarm();
+                    return Ok(bytes);
+                }
                 Err(DownloadStreamError::Network(err)) => {
                     drop(writer);
-                    let _ = tokio::fs::remove_file(dest).await;
+                    let _ = tokio::fs::remove_file(&tmp_path).await;
+                    tmp_guard.disarm();
                     if attempt < DOWNLOAD_MAX_RETRIES {
                         let backoff = DOWNLOAD_RETRY_BACKOFF * (attempt as u32 + 1);
                         warn!(
@@ -1036,7 +1106,8 @@ impl QqClient {
                 }
                 Err(DownloadStreamError::Fatal(err)) => {
                     drop(writer);
-                    let _ = tokio::fs::remove_file(dest).await;
+                    let _ = tokio::fs::remove_file(&tmp_path).await;
+                    tmp_guard.disarm();
                     return Err(err);
                 }
             }
@@ -1663,14 +1734,42 @@ pub(crate) fn is_url_not_allowed_error(body: &str) -> bool {
         || raw_msg.contains("外链")
 }
 
+/// Returns `true` when the QQ API body reports code `40034006` (`消息内容违规`) or an explicit
+/// content-filter / moderation rejection.
+#[must_use]
+pub(crate) fn is_content_violation_error(body: &str) -> bool {
+    let parsed = parse_qq_api_error(body);
+    if let Some(code) = parsed.as_ref().and_then(QqApiErrorResponse::error_code)
+        && code == 40_034_006
+    {
+        return true;
+    }
+    let raw_msg = parsed
+        .as_ref()
+        .and_then(|e| e.message.as_deref())
+        .unwrap_or(body);
+    raw_msg.contains("内容违规")
+        || raw_msg.contains("消息内容违规")
+        || raw_msg.contains("敏感词")
+}
+
+/// Returns `true` when a delivery error wraps a QQ content-filter rejection (`40034006`).
+#[must_use]
+pub(crate) fn is_content_violation_anyhow(err: &anyhow::Error) -> bool {
+    let msg = err.to_string();
+    msg.contains("40034006") || msg.contains("内容违规") || msg.contains("敏感词")
+}
+
 /// Returns `true` ONLY for explicit client-side "Markdown unsupported / no Markdown permission"
 /// rejections, never for transient server errors, rate limits (`429`), passive reply exhaustion
-/// (`40034128`), or proactive permission failures (`40034105`).
+/// (`40034128`), proactive permission failures (`40034105`), URL blocks, or content-filter blocks.
 #[must_use]
 fn is_markdown_unsupported_rejection(status: reqwest::StatusCode, body: &str) -> bool {
     if !status.is_client_error()
         || status == reqwest::StatusCode::UNAUTHORIZED
         || status == reqwest::StatusCode::TOO_MANY_REQUESTS
+        || is_url_not_allowed_error(body)
+        || is_content_violation_error(body)
     {
         return false;
     }
@@ -1761,7 +1860,27 @@ fn parse_message_response(body: &str, context_label: &str) -> MessageResponse {
         return MessageResponse::default();
     }
     match serde_json::from_str::<MessageResponse>(body) {
-        Ok(parsed) => parsed,
+        Ok(parsed) => {
+            if parsed.id.is_some() && parsed.ref_idx().is_none() {
+                let now_secs = SystemTime::now()
+                    .duration_since(UNIX_EPOCH)
+                    .map_or(0, |d| d.as_secs());
+                let prev = MISSING_REF_IDX_WARN_SECS.load(Ordering::Relaxed);
+                if now_secs.saturating_sub(prev) >= 600
+                    && MISSING_REF_IDX_WARN_SECS
+                        .compare_exchange(prev, now_secs, Ordering::AcqRel, Ordering::Relaxed)
+                        .is_ok()
+                {
+                    warn!(
+                        context = context_label,
+                        msg_id = parsed.id.as_deref().unwrap_or(""),
+                        keys = %json_keys_preview(body),
+                        "QQ MessageResponse returned id without ext_info.ref_idx; quote-replies will rely on content-match fallback"
+                    );
+                }
+            }
+            parsed
+        }
         Err(err) => {
             warn!(
                 context = context_label,
@@ -2865,6 +2984,91 @@ mod tests {
                 )
                 .await
                 .is_err()
+        );
+
+        server.abort();
+    }
+
+    #[tokio::test]
+    async fn content_violation_40034006_skips_plain_retry_and_keeps_markdown() {
+        assert!(is_content_violation_error(
+            r#"{"code":40034006,"message":"消息内容违规"}"#
+        ));
+        assert!(!is_markdown_unsupported_rejection(
+            reqwest::StatusCode::BAD_REQUEST,
+            r#"{"code":999999,"message":"不支持外链发送"}"#
+        ));
+        assert!(!is_markdown_unsupported_rejection(
+            reqwest::StatusCode::BAD_REQUEST,
+            r#"{"code":40034006,"message":"消息内容违规"}"#
+        ));
+
+        let message_calls = Arc::new(AtomicUsize::new(0));
+        let mc = message_calls.clone();
+        let (base_url, server) = spawn_mock_http(move |req_line, _| {
+            if req_line.starts_with("POST /app/getAppAccessToken ") {
+                (
+                    200,
+                    r#"{"access_token":"tok","expires_in":7200}"#.to_string(),
+                )
+            } else if req_line.starts_with("POST /v2/groups/g1/messages ") {
+                mc.fetch_add(1, Ordering::SeqCst);
+                (
+                    400,
+                    r#"{"code":40034006,"message":"消息内容违规"}"#.to_string(),
+                )
+            } else {
+                (404, "{}".to_string())
+            }
+        })
+        .await;
+
+        let client = QqClient::new_for_test("id", "sec", &base_url, &base_url);
+        let err = client
+            .send_message_with_meta(QqTarget::Group("g1"), "**blocked**", "m_cv")
+            .await
+            .expect_err("40034006 must fail without plain-text retry");
+        assert!(is_content_violation_anyhow(&err));
+        assert_eq!(
+            message_calls.load(Ordering::SeqCst),
+            1,
+            "40034006 must short-circuit without redundant plain-text retry"
+        );
+        assert!(!client.is_markdown_disabled());
+
+        server.abort();
+    }
+
+    #[tokio::test]
+    async fn proactive_503_is_not_retried_to_prevent_duplicates() {
+        let message_calls = Arc::new(AtomicUsize::new(0));
+        let mc = message_calls.clone();
+        let (base_url, server) = spawn_mock_http(move |req_line, _| {
+            if req_line.starts_with("POST /app/getAppAccessToken ") {
+                (
+                    200,
+                    r#"{"access_token":"tok","expires_in":7200}"#.to_string(),
+                )
+            } else if req_line.starts_with("POST /v2/groups/g1/messages ") {
+                mc.fetch_add(1, Ordering::SeqCst);
+                (503, r#"{"message":"service unavailable"}"#.to_string())
+            } else {
+                (404, "{}".to_string())
+            }
+        })
+        .await;
+
+        let client = QqClient::new_for_test("id", "sec", &base_url, &base_url);
+        assert!(
+            client
+                .send_plain_message_with_meta(QqTarget::Group("g1"), "proactive hi", "")
+                .await
+                .is_err()
+        );
+        assert_eq!(
+            message_calls.load(Ordering::SeqCst),
+            1,
+            "proactive message (no msg_id/msg_seq) must not retry HTTP 503"
         );
 
         server.abort();

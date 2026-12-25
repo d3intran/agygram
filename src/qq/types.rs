@@ -498,12 +498,16 @@ pub(crate) struct UploadMediaResponse {
 pub(crate) struct MessageExtInfo {
     #[serde(default)]
     pub ref_idx: Option<String>,
+    #[serde(default)]
+    pub msg_idx: Option<String>,
 }
 
 #[derive(Debug, Default, Deserialize, Clone)]
 pub(crate) struct MessageResponse {
     #[serde(default)]
     pub id: Option<String>,
+    #[serde(default)]
+    pub ref_idx: Option<String>,
     #[serde(default)]
     pub ext_info: Option<MessageExtInfo>,
 }
@@ -513,9 +517,24 @@ impl MessageResponse {
     pub(crate) fn ref_idx(&self) -> Option<&str> {
         self.ext_info
             .as_ref()
-            .and_then(|ext| ext.ref_idx.as_deref())
-            .map(str::trim)
-            .filter(|s| !s.is_empty())
+            .and_then(|ext| {
+                ext.ref_idx
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .or_else(|| {
+                        ext.msg_idx
+                            .as_deref()
+                            .map(str::trim)
+                            .filter(|s| !s.is_empty())
+                    })
+            })
+            .or_else(|| {
+                self.ref_idx
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+            })
     }
 }
 

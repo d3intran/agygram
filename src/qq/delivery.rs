@@ -1,7 +1,9 @@
 //! QQ reply delivery, passive 5-slot budget planning, long-reply graceful degradation,
 //! placeholder recall guard, credential privacy detection, and detached follow-up streaming.
 
-use super::client::{QqClient, QqTarget, is_passive_or_proactive_limit_error};
+use super::client::{
+    QqClient, QqTarget, is_content_violation_anyhow, is_passive_or_proactive_limit_error,
+};
 use super::context;
 use super::formatter::{QqFormatter, render_qq_plain_text, split_qq_plain_chunks};
 use super::media::{
@@ -143,12 +145,29 @@ async fn wait_for_in_flight_placeholder(msg_id: &str) {
     }
 }
 
+/// Byte ceiling for detached follow-up text accumulation (512 KiB) to protect low-RAM VPS hosts.
+const MAX_DETACHED_TEXT_BYTES: usize = 512 * 1024;
+
 /// Summary metrics for one delivered QQ reply turn.
-#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Default, Clone, PartialEq, Eq)]
 pub(crate) struct DeliveryStats {
     pub chunks_sent: usize,
     pub artifacts_sent: usize,
     pub overflow_saved: bool,
+    pub degraded_fallback: bool,
+    pub fallback_reason: Option<&'static str>,
+    pub archived_reply_path: Option<PathBuf>,
+}
+
+/// Detailed result from [`reply_with_budget_detailed`].
+#[derive(Debug, Default, Clone)]
+pub(crate) struct ReplyBudgetOutcome {
+    pub last_id: Option<String>,
+    pub chunks_sent: usize,
+    pub overflow_saved: bool,
+    pub degraded_fallback: bool,
+    pub fallback_reason: Option<&'static str>,
+    pub archived_reply_path: Option<PathBuf>,
 }
 
 /// Chunking plan produced by [`plan_qq_text_chunks`].
@@ -426,7 +445,7 @@ pub(crate) fn message_contains_secret_pattern(text: &str) -> bool {
         "client_secret=",
         "api_key=",
     ] {
-        if let Some(pos) = lower.find(kv_key) {
+        for (pos, _) in lower.match_indices(kv_key) {
             let val = text[pos + kv_key.len()..]
                 .split_whitespace()
                 .next()
@@ -721,6 +740,31 @@ pub(crate) async fn reply_with_budget(
     planned_artifact_slots: usize,
     scratch_dir: Option<&Path>,
 ) -> Result<(Option<String>, usize, bool)> {
+    let outcome = reply_with_budget_detailed(
+        client,
+        target,
+        msg_id,
+        text,
+        slots_already_used,
+        planned_artifact_slots,
+        scratch_dir,
+        false,
+    )
+    .await?;
+    Ok((outcome.last_id, outcome.chunks_sent, outcome.overflow_saved))
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(crate) async fn reply_with_budget_detailed(
+    client: &QqClient,
+    target: QqTarget<'_>,
+    msg_id: &str,
+    text: &str,
+    slots_already_used: usize,
+    planned_artifact_slots: usize,
+    scratch_dir: Option<&Path>,
+    is_shared_group: bool,
+) -> Result<ReplyBudgetOutcome> {
     let trimmed_input = text.trim_end();
     let plain_mode = client.is_markdown_disabled();
     let rendered = if plain_mode {
@@ -806,11 +850,11 @@ pub(crate) async fn reply_with_budget(
                 if chunks_sent > 0 && is_passive_or_proactive_limit_error(&err) {
                     if !overflow_saved
                         && let Some(dir) = scratch_dir
-                        && save_overflow_reply_markdown(dir, msg_id, archive_source)
-                            .await
-                            .is_some()
+                        && let Some(saved_path) =
+                            save_overflow_reply_markdown(dir, msg_id, archive_source).await
                     {
                         overflow_saved = true;
+                        overflow_file = Some(saved_path);
                     }
                     warn!(
                         target_kind = target.kind_label(),
@@ -820,7 +864,14 @@ pub(crate) async fn reply_with_budget(
                         error = %format!("{err:#}"),
                         "QQ passive/proactive reply quota exhausted mid-reply; saved full reply cleanly"
                     );
-                    return Ok((last_id, chunks_sent, overflow_saved));
+                    return Ok(ReplyBudgetOutcome {
+                        last_id,
+                        chunks_sent,
+                        overflow_saved,
+                        degraded_fallback: false,
+                        fallback_reason: None,
+                        archived_reply_path: overflow_file,
+                    });
                 }
                 if chunks_sent == 0 {
                     let mut archived_name = overflow_file
@@ -838,9 +889,35 @@ pub(crate) async fn reply_with_budget(
                             .file_name()
                             .and_then(|n| n.to_str())
                             .map(str::to_string);
+                        overflow_file = Some(saved_path);
                     }
                     if !is_passive_or_proactive_limit_error(&err) {
-                        let fallback_msg = if let Some(ref name) = archived_name {
+                        let is_content_violation = is_content_violation_anyhow(&err);
+                        let fallback_reason = if is_content_violation {
+                            "content_violation"
+                        } else {
+                            "delivery_error"
+                        };
+                        let fallback_msg = if is_content_violation {
+                            if is_shared_group {
+                                "⚠️ 回复触发 QQ 内容安全拦截（40034006），无法直接发送文字。可让我换种表述精简重发，或以图片摘要形式发出。".to_string()
+                            } else if let Some(ref name) = archived_name {
+                                format!(
+                                    "⚠️ 回复触发 QQ 内容安全拦截（40034006），完整内容已归档至 scratch/{name}。可让我换种表述、以图片摘要发出，或使用 /file 获取。"
+                                )
+                            } else {
+                                "⚠️ 回复触发 QQ 内容安全拦截（40034006），无法直接发送文字。可让我换种表述重发，或以图片摘要形式发出。".to_string()
+                            }
+                        } else if is_shared_group {
+                            if let Some(ref name) = archived_name {
+                                format!(
+                                    "⚠️ 回复发送受限（平台限制或网络异常），完整内容已归档至 scratch/{name}，可回复「继续」或让我换种方式/图片摘要重发。"
+                                )
+                            } else {
+                                "⚠️ 回复发送受限（平台限制或网络异常），请稍后重试或回复「继续」。"
+                                    .to_string()
+                            }
+                        } else if let Some(ref name) = archived_name {
                             format!(
                                 "⚠️ 回复发送受限（可能包含平台拦截内容或网络异常），完整内容已归档至 scratch/{name}，可回复「继续」或使用 /file 获取。"
                             )
@@ -863,11 +940,19 @@ pub(crate) async fn reply_with_budget(
                             );
                             warn!(
                                 target_kind = target.kind_label(),
+                                fallback_reason,
                                 overflow_saved,
                                 error = %format!("{err:#}"),
                                 "QQ initial chunk delivery failed; sent minimal plain-text fallback notice"
                             );
-                            return Ok((sent_meta.id, 1, overflow_saved));
+                            return Ok(ReplyBudgetOutcome {
+                                last_id: sent_meta.id,
+                                chunks_sent: 1,
+                                overflow_saved,
+                                degraded_fallback: true,
+                                fallback_reason: Some(fallback_reason),
+                                archived_reply_path: overflow_file,
+                            });
                         }
                     }
                 }
@@ -910,7 +995,14 @@ pub(crate) async fn reply_with_budget(
         }
     }
 
-    Ok((last_id, chunks_sent, overflow_saved))
+    Ok(ReplyBudgetOutcome {
+        last_id,
+        chunks_sent,
+        overflow_saved,
+        degraded_fallback: false,
+        fallback_reason: None,
+        archived_reply_path: overflow_file,
+    })
 }
 
 fn contains_markdown_table(text: &str) -> bool {
@@ -965,6 +1057,7 @@ pub(crate) async fn deliver_qq_reply(
     slots_already_used: usize,
     extra_notice_prefix: Option<&str>,
     extra_footer_hint: Option<&str>,
+    is_shared_group: bool,
 ) -> Result<DeliveryStats> {
     let (cleaned_reply, explicit_artifacts) = collect_explicit_deliverables_with_brain_async(
         user_prompt,
@@ -988,8 +1081,16 @@ pub(crate) async fn deliver_qq_reply(
     });
 
     let remaining_passive_slots = QQ_PASSIVE_REPLY_LIMIT.saturating_sub(slots_already_used);
-    let planned_artifact_slots =
-        count_planned_artifact_slots(&explicit_artifacts).min(remaining_passive_slots);
+    let planned_artifact_slots = count_planned_artifact_slots(&explicit_artifacts)
+        .min(remaining_passive_slots.saturating_sub(1));
+
+    struct TextDeliveryOutcome {
+        chunks_sent: usize,
+        overflow_saved: bool,
+        degraded_fallback: bool,
+        fallback_reason: Option<&'static str>,
+        archived_reply_path: Option<PathBuf>,
+    }
 
     // Overlap rich-media `/files` uploads (`srv_send_msg: false`) with text/voice delivery so
     // images arrive immediately after the text message with zero extra sequential upload delay.
@@ -997,6 +1098,9 @@ pub(crate) async fn deliver_qq_reply(
         let mut voice_sent = false;
         let mut chunks_sent = 0usize;
         let mut overflow_saved = false;
+        let mut degraded_fallback = false;
+        let mut fallback_reason: Option<&'static str> = None;
+        let mut archived_reply_path: Option<PathBuf> = None;
 
         if should_send_voice {
             if let Some(ref api_key) = config.fish_api_key {
@@ -1061,7 +1165,7 @@ pub(crate) async fn deliver_qq_reply(
                 composed.push_str(footer.trim());
             }
 
-            let res = reply_with_budget(
+            let res = reply_with_budget_detailed(
                 client,
                 target,
                 msg_id,
@@ -1069,12 +1173,16 @@ pub(crate) async fn deliver_qq_reply(
                 slots_already_used.saturating_add(chunks_sent),
                 planned_artifact_slots,
                 scratch_dir,
+                is_shared_group,
             )
             .await;
             match res {
-                Ok((_, sent, saved)) => {
-                    chunks_sent += sent;
-                    overflow_saved = saved;
+                Ok(outcome) => {
+                    chunks_sent += outcome.chunks_sent;
+                    overflow_saved = outcome.overflow_saved;
+                    degraded_fallback = outcome.degraded_fallback;
+                    fallback_reason = outcome.fallback_reason;
+                    archived_reply_path = outcome.archived_reply_path;
                 }
                 Err(err) if voice_sent => {
                     warn!(
@@ -1117,17 +1225,39 @@ pub(crate) async fn deliver_qq_reply(
                 }
             }
         }
-        Ok::<(usize, bool), anyhow::Error>((chunks_sent, overflow_saved))
+        Ok::<TextDeliveryOutcome, anyhow::Error>(TextDeliveryOutcome {
+            chunks_sent,
+            overflow_saved,
+            degraded_fallback,
+            fallback_reason,
+            archived_reply_path,
+        })
     };
 
+    let reserved_reply_slots = if should_send_voice
+        && config.fish_api_key.is_some()
+        && voice_reply_needs_text_companion(display_text)
+        && remaining_passive_slots >= 2
+    {
+        2
+    } else {
+        1
+    };
+    let artifact_upload_limit = remaining_passive_slots.saturating_sub(reserved_reply_slots);
     let preupload_fut = prepare_qq_artifact_uploads_with_limit(
         client,
         target,
         &explicit_artifacts,
-        remaining_passive_slots,
+        artifact_upload_limit,
     );
     let (text_res, prepared_artifacts) = tokio::join!(text_delivery_fut, preupload_fut);
-    let (chunks_sent, overflow_saved) = text_res?;
+    let TextDeliveryOutcome {
+        chunks_sent,
+        overflow_saved,
+        degraded_fallback,
+        fallback_reason,
+        archived_reply_path,
+    } = text_res?;
 
     let slots_before_artifacts = slots_already_used.saturating_add(chunks_sent);
     let artifacts_sent = deliver_prepared_qq_artifacts_with_slots(
@@ -1142,6 +1272,9 @@ pub(crate) async fn deliver_qq_reply(
         chunks_sent,
         artifacts_sent,
         overflow_saved,
+        degraded_fallback,
+        fallback_reason,
+        archived_reply_path,
     })
 }
 
@@ -1152,6 +1285,8 @@ pub(crate) struct QqFollowupParams {
     pub target: OwnedQqTarget,
     pub chat_id: i64,
     pub generation: u64,
+    pub conversation_epoch: u64,
+    pub is_shared_group: bool,
     pub msg_id: String,
     pub user_prompt: String,
     pub should_send_voice: bool,
@@ -1169,7 +1304,8 @@ pub(crate) struct QqFollowupParams {
 /// Continues draining a detached `agy` process (e.g. an asynchronous `image-generator` subagent
 /// that completed after Turn 1's interim reply) and delivers subsequent replies and generated
 /// media back to QQ automatically. Cooperatively exits on gateway shutdown or per-chat cancel
-/// (`/cancel`, `/new`), and propagates final `Checkpoint` / context watermarks into compaction.
+/// (`/cancel`, `/new`, `/resume`), stays alive across subsequent foreground turns in the same
+/// conversation epoch, and propagates final `Checkpoint` / context watermarks into compaction.
 pub(crate) async fn stream_qq_detached_followups(params: QqFollowupParams) {
     let QqFollowupParams {
         client,
@@ -1178,6 +1314,8 @@ pub(crate) async fn stream_qq_detached_followups(params: QqFollowupParams) {
         target,
         chat_id,
         generation,
+        conversation_epoch,
+        is_shared_group,
         msg_id,
         user_prompt,
         should_send_voice,
@@ -1193,6 +1331,7 @@ pub(crate) async fn stream_qq_detached_followups(params: QqFollowupParams) {
     } = params;
 
     let mut pending_text = String::new();
+    let mut pending_truncated = false;
     let mut followup_saw_checkpoint = false;
     let mut followup_context_tokens: Option<u64> = None;
     let mut saw_final_result = false;
@@ -1243,13 +1382,32 @@ pub(crate) async fn stream_qq_detached_followups(params: QqFollowupParams) {
                 info!(chat_id, generation, summary = %summary, "QQ detached subagent update");
             }
             StreamEvent::TextDelta(delta) => {
-                pending_text.push_str(&delta);
+                if !pending_truncated {
+                    if pending_text.len().saturating_add(delta.len()) <= MAX_DETACHED_TEXT_BYTES {
+                        pending_text.push_str(&delta);
+                    } else {
+                        let rem = MAX_DETACHED_TEXT_BYTES.saturating_sub(pending_text.len());
+                        let mut end = 0usize;
+                        for (idx, ch) in delta.char_indices() {
+                            let next = idx + ch.len_utf8();
+                            if next > rem {
+                                break;
+                            }
+                            end = next;
+                        }
+                        pending_text.push_str(&delta[..end]);
+                        pending_text.push_str("\n\n…（后台输出超过 512 KiB 上限，后续已截断）");
+                        pending_truncated = true;
+                    }
+                }
             }
             StreamEvent::TurnComplete { text } => {
                 let turn_text = if !text.trim().is_empty() {
                     pending_text.clear();
+                    pending_truncated = false;
                     text
                 } else {
+                    pending_truncated = false;
                     std::mem::take(&mut pending_text)
                 };
                 let turn_trimmed = turn_text.trim_end();
@@ -1257,13 +1415,17 @@ pub(crate) async fn stream_qq_detached_followups(params: QqFollowupParams) {
                     continue;
                 }
                 if turn_cancel.is_cancelled()
-                    || !session_mgr.is_generation_current(chat_id, generation).await
+                    || !session_mgr
+                        .is_detached_turn_active(chat_id, generation, conversation_epoch)
+                        .await
                 {
                     info!(
                         chat_id,
                         generation,
-                        "QQ detached turn superseded or cancelled, stopping follow-up stream"
+                        conversation_epoch,
+                        "QQ detached turn cancelled or conversation switched, stopping follow-up stream"
                     );
+                    cancelled = true;
                     break;
                 }
                 let brain_dir =
@@ -1285,6 +1447,7 @@ pub(crate) async fn stream_qq_detached_followups(params: QqFollowupParams) {
                     slots_already_used,
                     None,
                     None,
+                    is_shared_group,
                 )
                 .await
                 {
@@ -1296,6 +1459,7 @@ pub(crate) async fn stream_qq_detached_followups(params: QqFollowupParams) {
                             generation,
                             chunks = stats.chunks_sent,
                             artifacts = stats.artifacts_sent,
+                            degraded_fallback = stats.degraded_fallback,
                             "Delivered QQ detached follow-up turn"
                         );
                     }
@@ -1349,7 +1513,9 @@ pub(crate) async fn stream_qq_detached_followups(params: QqFollowupParams) {
                 let final_trimmed = final_text.trim_end();
                 if !final_trimmed.is_empty()
                     && !turn_cancel.is_cancelled()
-                    && session_mgr.is_generation_current(chat_id, generation).await
+                    && session_mgr
+                        .is_detached_turn_active(chat_id, generation, conversation_epoch)
+                        .await
                 {
                     let brain_dir =
                         resolve_conversation_brain_dir_async(conversation_id.as_deref()).await;
@@ -1370,6 +1536,7 @@ pub(crate) async fn stream_qq_detached_followups(params: QqFollowupParams) {
                         slots_already_used,
                         None,
                         None,
+                        is_shared_group,
                     )
                     .await
                     {
@@ -1379,6 +1546,7 @@ pub(crate) async fn stream_qq_detached_followups(params: QqFollowupParams) {
                                 generation,
                                 chunks = stats.chunks_sent,
                                 artifacts = stats.artifacts_sent,
+                                degraded_fallback = stats.degraded_fallback,
                                 "Delivered QQ detached final result"
                             );
                         }
@@ -1397,7 +1565,9 @@ pub(crate) async fn stream_qq_detached_followups(params: QqFollowupParams) {
             StreamEvent::Error(err) => {
                 warn!(chat_id, error = %err, "StreamEvent error in QQ detached follow-up");
                 if !turn_cancel.is_cancelled()
-                    && session_mgr.is_generation_current(chat_id, generation).await
+                    && session_mgr
+                        .is_detached_turn_active(chat_id, generation, conversation_epoch)
+                        .await
                 {
                     let _ = reply_with_budget(
                         &client,
@@ -1539,6 +1709,9 @@ mod tests {
         ));
         assert!(!message_contains_secret_pattern(
             "auth_token=<REDACTED> 这是文档示例"
+        ));
+        assert!(message_contains_secret_pattern(
+            "api_key=<REDACTED> api_key=real_secret_value_12345"
         ));
     }
 
@@ -2084,6 +2257,7 @@ mod tests {
             0,
             None,
             None,
+            false,
         )
         .await
         .unwrap();
@@ -2157,6 +2331,7 @@ mod tests {
             )
             .await;
 
+        let epoch = session_mgr.conversation_epoch(chat_id).await;
         let (tx, rx) = mpsc::channel::<StreamEvent>(8);
         let turn_cancel = CancellationToken::new();
         let handle = tokio::spawn(stream_qq_detached_followups(QqFollowupParams {
@@ -2166,6 +2341,8 @@ mod tests {
             target: OwnedQqTarget::C2c("u_cancel".to_string()),
             chat_id,
             generation: turn_gen,
+            conversation_epoch: epoch,
+            is_shared_group: false,
             msg_id: "m_det".to_string(),
             user_prompt: "run async".to_string(),
             should_send_voice: false,
@@ -2460,5 +2637,177 @@ mod tests {
         );
 
         server.abort();
+    }
+
+    #[tokio::test]
+    async fn test_detached_qq_followup_survives_turn_2_and_delivers_result() {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let delivered = Arc::new(std::sync::Mutex::new(Vec::<String>::new()));
+        let del_srv = delivered.clone();
+
+        let server = tokio::spawn(async move {
+            loop {
+                let Ok((mut stream, _)) = listener.accept().await else {
+                    break;
+                };
+                let del = del_srv.clone();
+                tokio::spawn(async move {
+                    let mut buf = Vec::with_capacity(4096);
+                    let mut tmp = [0u8; 2048];
+                    let header_end;
+                    loop {
+                        let Ok(n) = stream.read(&mut tmp).await else {
+                            return;
+                        };
+                        if n == 0 {
+                            return;
+                        }
+                        buf.extend_from_slice(&tmp[..n]);
+                        if let Some(pos) = buf.windows(4).position(|w| w == b"\r\n\r\n") {
+                            header_end = pos + 4;
+                            break;
+                        }
+                    }
+                    let headers = String::from_utf8_lossy(&buf[..header_end]).to_string();
+                    let content_len = headers
+                        .lines()
+                        .find_map(|line| {
+                            let (k, v) = line.split_once(':')?;
+                            k.trim()
+                                .eq_ignore_ascii_case("content-length")
+                                .then(|| v.trim().parse::<usize>().ok())
+                                .flatten()
+                        })
+                        .unwrap_or(0);
+                    while buf.len() < header_end + content_len {
+                        let Ok(n) = stream.read(&mut tmp).await else {
+                            return;
+                        };
+                        if n == 0 {
+                            break;
+                        }
+                        buf.extend_from_slice(&tmp[..n]);
+                    }
+                    let req_line = headers.lines().next().unwrap_or("");
+                    let body = String::from_utf8_lossy(
+                        &buf[header_end..(header_end + content_len).min(buf.len())],
+                    )
+                    .to_string();
+                    let resp_body = if req_line.starts_with("POST /app/getAppAccessToken ") {
+                        r#"{"access_token":"tok","expires_in":7200}"#
+                    } else {
+                        del.lock().unwrap().push(body);
+                        r#"{"id":"det_followup_msg"}"#
+                    };
+                    let raw = format!(
+                        "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{resp_body}",
+                        resp_body.len()
+                    );
+                    let _ = stream.write_all(raw.as_bytes()).await;
+                    let _ = stream.shutdown().await;
+                });
+            }
+        });
+
+        let dir = std::env::temp_dir().join(format!(
+            "agygram_qq_detached_turn2_test_{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+
+        let base = format!("http://{addr}");
+        let client = Arc::new(QqClient::new_for_test("id", "sec", &base, &base));
+        client.configure_markdown_override(Some(false));
+        let config = Arc::new(Config {
+            default_workspace: dir.to_string_lossy().into_owned(),
+            auto_compact_threshold_tokens: 0,
+            ..Config::default()
+        });
+        let session_mgr = Arc::new(SessionManager::with_storage_path(
+            dir.to_string_lossy().into_owned(),
+            String::new(),
+            "accept-edits".to_string(),
+            dir.join("sessions.json"),
+        ));
+
+        let chat_id = -424244_i64;
+        let gen1 = session_mgr.begin_turn(chat_id).await.unwrap();
+        let _ = session_mgr
+            .finish_turn(
+                chat_id,
+                gen1,
+                TurnOutcome {
+                    conversation_id: Some("conv-det-t2".to_string()),
+                    status: "SUCCESS",
+                    input_chars: 10,
+                    output_chars: 10,
+                    usage: None,
+                    usage_is_cumulative: false,
+                    context_tokens: Some(10_000),
+                    num_turns: Some(1),
+                    saw_checkpoint: false,
+                    system_prompt_sent: true,
+                    injected_system_prompt_hash: None,
+                    injected_voice_guide: false,
+                    injected_widget_guide: false,
+                    duration_seconds: Some(1.0),
+                    detached: true,
+                },
+            )
+            .await;
+        let epoch1 = session_mgr.conversation_epoch(chat_id).await;
+
+        let (tx, rx) = mpsc::channel::<StreamEvent>(8);
+        let handle = tokio::spawn(stream_qq_detached_followups(QqFollowupParams {
+            client,
+            config,
+            session_mgr: session_mgr.clone(),
+            target: OwnedQqTarget::Group("g_det_t2".to_string()),
+            chat_id,
+            generation: gen1,
+            conversation_epoch: epoch1,
+            is_shared_group: true,
+            msg_id: "m_det_t2".to_string(),
+            user_prompt: "generate image".to_string(),
+            should_send_voice: false,
+            effective_voice_ref: None,
+            artifact_roots: vec![dir.clone()],
+            scratch_dir: dir.clone(),
+            slots_already_used: 1,
+            conversation_id: Some("conv-det-t2".to_string()),
+            stream_rx: rx,
+            turn_cancel: CancellationToken::new(),
+            shutdown_cancel: CancellationToken::new(),
+            cancel_guard: None,
+        }));
+
+        // Start & finish Turn 2 in the SAME conversation epoch — generation advances (`gen2 > gen1`),
+        // but Turn 1's detached follow-up MUST remain active and deliver its reply!
+        let gen2 = session_mgr.begin_turn(chat_id).await.unwrap();
+        assert_ne!(gen2, gen1);
+        session_mgr.release_turn(chat_id, gen2).await;
+
+        tx.send(StreamEvent::TurnComplete {
+            text: "后台图片已生成完成".to_string(),
+        })
+        .await
+        .unwrap();
+        drop(tx);
+
+        tokio::time::timeout(Duration::from_secs(3), handle)
+            .await
+            .expect("detached follow-up must finish on stream EOF")
+            .unwrap();
+
+        let sent = delivered.lock().unwrap().join("\n");
+        assert!(
+            sent.contains("后台图片已生成完成"),
+            "detached follow-up must NOT be dropped by Turn 2: {sent}"
+        );
+
+        server.abort();
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

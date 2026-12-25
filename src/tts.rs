@@ -1,6 +1,6 @@
 use crate::text::{decode_html_entity, find_html_tag_end};
 use anyhow::{Context, Result};
-use bytes::Bytes;
+use bytes::{Bytes, BytesMut};
 use serde::Serialize;
 use std::borrow::Cow;
 use std::sync::{OnceLock, RwLock};
@@ -11,6 +11,8 @@ const FISH_TTS_MODEL: &str = "s2.1-pro-free";
 const TTS_CONNECT_TIMEOUT: Duration = Duration::from_secs(10);
 const TTS_REQUEST_TIMEOUT: Duration = Duration::from_secs(30);
 const TTS_RETRY_BACKOFF: Duration = Duration::from_millis(400);
+const MAX_TTS_AUDIO_BYTES: usize = 5 * 1024 * 1024;
+const MAX_TTS_ERROR_BYTES: usize = 4 * 1024;
 const MAX_SPEECH_CHARS: usize = 450;
 const MIN_SENTENCE_SNAP_CHARS: usize = MAX_SPEECH_CHARS / 2;
 
@@ -103,12 +105,60 @@ fn is_retryable_tts_status(status: reqwest::StatusCode) -> bool {
     status.is_server_error()
 }
 
+enum TtsBodyReadError {
+    TooLarge(u64),
+    Transport(reqwest::Error),
+}
+
+async fn read_response_bytes_bounded(
+    mut res: reqwest::Response,
+    max_bytes: usize,
+) -> std::result::Result<Bytes, TtsBodyReadError> {
+    if let Some(len) = res.content_length()
+        && len > max_bytes as u64
+    {
+        return Err(TtsBodyReadError::TooLarge(len));
+    }
+    let initial_cap = res
+        .content_length()
+        .and_then(|l| usize::try_from(l).ok())
+        .map_or(8192, |l| l.min(max_bytes).min(64 * 1024));
+    let mut buf = BytesMut::with_capacity(initial_cap);
+    while let Some(chunk) = res.chunk().await.map_err(TtsBodyReadError::Transport)? {
+        let next_len = buf.len().saturating_add(chunk.len());
+        if next_len > max_bytes {
+            return Err(TtsBodyReadError::TooLarge(next_len as u64));
+        }
+        buf.extend_from_slice(&chunk);
+    }
+    Ok(buf.freeze())
+}
+
+async fn read_error_text_bounded(mut res: reqwest::Response, max_bytes: usize) -> String {
+    let mut buf = Vec::with_capacity(max_bytes.min(1024));
+    while let Ok(Some(chunk)) = res.chunk().await {
+        let remaining = max_bytes.saturating_sub(buf.len());
+        if remaining == 0 {
+            break;
+        }
+        let take = chunk.len().min(remaining);
+        buf.extend_from_slice(&chunk[..take]);
+        if buf.len() >= max_bytes {
+            break;
+        }
+    }
+    String::from_utf8_lossy(&buf).into_owned()
+}
+
 /// Zero-copy Fish Audio TTS helper returning [`bytes::Bytes`].
 ///
-/// Retries once after a brief backoff on Fish Audio 5xx responses or connect/request timeouts.
+/// Enforces a streaming 5 MiB audio ceiling (4 KiB on error responses), rejects 0-byte audio,
+/// and retries once after a brief backoff on Fish Audio 5xx responses, connect/request timeouts,
+/// or transient mid-body read failures.
 ///
 /// # Errors
-/// Returns an error if the cleaned text is empty or the Fish Audio request fails.
+/// Returns an error if the cleaned text is empty, the response exceeds size bounds, or the Fish
+/// Audio request fails.
 pub async fn generate_speech_bytes(
     text: &str,
     api_key: &str,
@@ -161,13 +211,37 @@ pub async fn generate_speech_bytes(
 
         let status = res.status();
         if status.is_success() {
-            return res
-                .bytes()
-                .await
-                .context("Failed to read TTS response bytes");
+            match read_response_bytes_bounded(res, MAX_TTS_AUDIO_BYTES).await {
+                Ok(audio) => {
+                    if audio.is_empty() {
+                        anyhow::bail!("Fish Audio API returned empty audio payload");
+                    }
+                    return Ok(audio);
+                }
+                Err(TtsBodyReadError::TooLarge(size)) => {
+                    anyhow::bail!(
+                        "Fish Audio TTS audio exceeded {MAX_TTS_AUDIO_BYTES}-byte limit ({size} bytes)"
+                    );
+                }
+                Err(TtsBodyReadError::Transport(err)) => {
+                    if attempt + 1 < MAX_ATTEMPTS {
+                        tracing::warn!(
+                            attempt = attempt + 1,
+                            error = %err,
+                            "Fish Audio TTS transient mid-body read error; retrying once"
+                        );
+                        last_err = Some(
+                            anyhow::Error::new(err).context("Failed to read TTS response bytes"),
+                        );
+                        tokio::time::sleep(TTS_RETRY_BACKOFF).await;
+                        continue;
+                    }
+                    return Err(err).context("Failed to read TTS response bytes");
+                }
+            }
         }
 
-        let err_text = res.text().await.unwrap_or_default();
+        let err_text = read_error_text_bounded(res, MAX_TTS_ERROR_BYTES).await;
         if attempt + 1 < MAX_ATTEMPTS && is_retryable_tts_status(status) {
             tracing::warn!(
                 attempt = attempt + 1,
@@ -405,19 +479,23 @@ fn clean_speech_line(clean_prefix: &str, out: &mut String) {
 #[must_use]
 pub fn clean_text_for_speech(text: &str) -> String {
     let mut result = String::with_capacity(text.len().min(512));
-    let mut in_code_block = false;
+    let mut open_fence: Option<(u8, usize)> = None;
     let mut line_buf = String::with_capacity(128);
     let mut total_chars = 0usize;
 
     for line in text.lines() {
+        if let Some((f_byte, f_len)) = open_fence {
+            if is_code_fence_closer(line, f_byte, f_len) {
+                open_fence = None;
+            }
+            continue;
+        }
+        if let Some(opened) = parse_code_fence_opener(line) {
+            open_fence = Some(opened);
+            continue;
+        }
+
         let trimmed = line.trim();
-        if trimmed.starts_with("```") {
-            in_code_block = !in_code_block;
-            continue;
-        }
-        if in_code_block {
-            continue;
-        }
 
         // Skip URLs, tool logs, table dividers, raw JSON objects/arrays.
         if trimmed.starts_with("http://")
@@ -1282,13 +1360,14 @@ fn is_table_flip_char(c: char) -> bool {
 /// `(´･ω･`)`, `(╯°□°）╯︵ ┻━┻`, `╮(╯▽╰)╭`, `(o´ω`o)ﾉ`) before Fish Audio TTS synthesis so
 /// spoken replies don't vocalize decorative symbols while normal text replies keep them intact.
 #[must_use]
-pub fn strip_kaomoji_for_tts(text: &str) -> String {
+pub fn strip_kaomoji_for_tts(text: &str) -> Cow<'_, str> {
     if !text.contains(['(', '（']) {
-        return text.to_string();
+        return Cow::Borrowed(text);
     }
 
     let mut out = String::with_capacity(text.len());
     let mut i = 0usize;
+    let mut removed_any = false;
     let bytes = text.as_bytes();
 
     while i < bytes.len() {
@@ -1366,6 +1445,7 @@ pub fn strip_kaomoji_for_tts(text: &str) -> String {
                     }
 
                     if !single_kana || left_decor_chars > 0 || right_decor_chars > 0 {
+                        removed_any = true;
                         out.truncate(trim_len);
                         // Collapse duplicate space when kaomoji sat between words, or drop orphaned
                         // space right before fullwidth CJK sentence punctuation.
@@ -1389,7 +1469,11 @@ pub fn strip_kaomoji_for_tts(text: &str) -> String {
         i += ch.len_utf8();
     }
 
-    out.trim().to_string()
+    if !removed_any {
+        Cow::Borrowed(text.trim())
+    } else {
+        Cow::Owned(out.trim().to_string())
+    }
 }
 
 #[cfg(test)]
@@ -1474,10 +1558,13 @@ mod tests {
         assert_eq!(strip_kaomoji_for_tts("加油 (^_^) (T_T)"), "加油");
 
         // Normal Chinese/English/code/math/version parentheticals MUST remain untouched.
-        assert_eq!(
-            strip_kaomoji_for_tts("版本 (v1.9.0) 已发布（包含重要修复）。"),
-            "版本 (v1.9.0) 已发布（包含重要修复）。"
-        );
+        let untouched = strip_kaomoji_for_tts("版本 (v1.9.0) 已发布（包含重要修复）。");
+        assert_eq!(untouched, "版本 (v1.9.0) 已发布（包含重要修复）。");
+        assert!(matches!(untouched, Cow::Borrowed(_)));
+        assert!(matches!(
+            strip_kaomoji_for_tts("纯文本不含括号"),
+            Cow::Borrowed(_)
+        ));
         assert_eq!(
             strip_kaomoji_for_tts("气温 (20°C) 适合出行，函数 foo(a_b) 正常。"),
             "气温 (20°C) 适合出行，函数 foo(a_b) 正常。"
@@ -1497,6 +1584,11 @@ mod tests {
         let input = "# 标题\n这是一个 <b>加粗</b> 测试，以及一段 `代码`。\n```rust\nfn main() {}\n```\n结束。";
         let cleaned = clean_text_for_speech(input);
         assert_eq!(cleaned, "标题 这是一个 加粗 测试，以及一段 代码。 结束。");
+
+        // Also skip tilde fences and 4-backtick outer fences containing 3-backtick inner lines.
+        let nested_fences =
+            "前文。\n~~~python\nprint('skip')\n~~~\n中段。\n````md\n```\ninner code\n```\n````\n尾声。";
+        assert_eq!(clean_text_for_speech(nested_fences), "前文。 中段。 尾声。");
     }
 
     #[test]

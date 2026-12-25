@@ -18,7 +18,7 @@ use crate::models::{
 use crate::quota::{QuotaFetcher, QuotaOverview};
 use crate::session::{ChatSession, GlobalRuntimeStatus, SessionManager};
 use crate::text;
-use rustc_hash::FxHashMap;
+use rustc_hash::{FxHashMap, FxHashSet};
 use std::fmt::Write as _;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, OnceLock, RwLock};
@@ -63,6 +63,47 @@ static AGY_VERSION_CACHE: OnceLock<RwLock<Option<String>>> = OnceLock::new();
 static AGY_VERSION_BG_IN_FLIGHT: AtomicBool = AtomicBool::new(false);
 static RESUME_HASH_CACHE: OnceLock<RwLock<BoundedHashCache>> = OnceLock::new();
 static AGENT_HASH_CACHE: OnceLock<RwLock<BoundedHashCache>> = OnceLock::new();
+static INFLIGHT_HEAVY_CALLBACKS: OnceLock<std::sync::Mutex<FxHashSet<(i64, &'static str)>>> =
+    OnceLock::new();
+
+struct InFlightCallbackGuard {
+    key: (i64, &'static str),
+}
+
+impl Drop for InFlightCallbackGuard {
+    fn drop(&mut self) {
+        if let Some(lock) = INFLIGHT_HEAVY_CALLBACKS.get() {
+            let mut set = match lock.lock() {
+                Ok(g) => g,
+                Err(poisoned) => poisoned.into_inner(),
+            };
+            set.remove(&self.key);
+        }
+    }
+}
+
+fn heavy_callback_key(data: &str) -> Option<&'static str> {
+    match data {
+        "cp:home:r" => Some("cp:home:r"),
+        "cp:mf:r" => Some("cp:mf:r"),
+        "cp:quota:r" => Some("cp:quota:r"),
+        "cp:mcp" => Some("cp:mcp"),
+        "cp:plug" => Some("cp:plug"),
+        "cp:clog" => Some("cp:clog"),
+        _ => None,
+    }
+}
+
+fn try_enter_heavy_callback(chat_id: i64, action: &'static str) -> Option<InFlightCallbackGuard> {
+    let lock = INFLIGHT_HEAVY_CALLBACKS
+        .get_or_init(|| std::sync::Mutex::new(FxHashSet::default()));
+    let mut set = match lock.lock() {
+        Ok(g) => g,
+        Err(poisoned) => poisoned.into_inner(),
+    };
+    let key = (chat_id, action);
+    set.insert(key).then_some(InFlightCallbackGuard { key })
+}
 
 #[inline]
 const fn fnv1a_64(bytes: &[u8]) -> u64 {
@@ -1601,6 +1642,26 @@ pub async fn callback_handler(
         return Ok(());
     }
 
+    // Deduplicate concurrent heavy refresh/CLI callbacks per chat so rapid repeated taps cannot
+    // pile up serialized subprocess refreshes on low-RAM hosts.
+    let _heavy_guard = if let Some(heavy_key) = heavy_callback_key(&data) {
+        match try_enter_heavy_callback(chat_id, heavy_key) {
+            Some(guard) => Some(guard),
+            None => {
+                if let Err(err) = bot
+                    .answer_callback_query(q.id)
+                    .text("⏳ 正在同步中，请稍候...")
+                    .await
+                {
+                    log_telegram_err(chat_id, "answer_deduped_callback", err);
+                }
+                return Ok(());
+            }
+        }
+    } else {
+        None
+    };
+
     // Acknowledge callback concurrently so `edit_message_text` starts immediately without waiting
     // an extra Telegram HTTPS round-trip (~250-450ms) first.
     let is_manual_refresh = matches!(data.as_str(), "cp:home:r" | "cp:mf:r" | "cp:quota:r");
@@ -1757,10 +1818,9 @@ pub async fn callback_handler(
 
     if data.starts_with("rs:") || data.starts_with("rh:") || data.starts_with("resume:") {
         if let Some(resume_id) = decode_resume_callback(&data) {
-            runtime.cancel_chat_turn(chat_id).await;
-            session_mgr.cancel_task(chat_id).await;
+            runtime.cancel_chat_all(chat_id).await;
             if resume_id == "continue" {
-                session_mgr.resume_conversation(chat_id, None).await;
+                session_mgr.cancel_and_resume_conversation(chat_id, None).await;
                 render_and_edit_session_card(
                     &bot,
                     target_chat,
@@ -1772,7 +1832,7 @@ pub async fn callback_handler(
                 .await;
             } else {
                 session_mgr
-                    .resume_conversation(chat_id, Some(resume_id.clone()))
+                    .cancel_and_resume_conversation(chat_id, Some(resume_id.clone()))
                     .await;
                 let notice = format!(
                     "✅ <b>已绑定历史会话:</b> <code>{}</code>",
@@ -1876,9 +1936,8 @@ pub async fn callback_handler(
                 .await;
         }
         "cp:new" | "cmd:new" => {
-            runtime.cancel_chat_turn(chat_id).await;
-            session_mgr.cancel_task(chat_id).await;
-            session_mgr.reset_conversation(chat_id).await;
+            runtime.cancel_chat_all(chat_id).await;
+            session_mgr.cancel_and_reset_conversation(chat_id).await;
             render_and_edit_session_card(
                 &bot,
                 target_chat,
@@ -1890,7 +1949,7 @@ pub async fn callback_handler(
             .await;
         }
         "cp:cancel" => {
-            runtime.cancel_chat_turn(chat_id).await;
+            runtime.cancel_chat_all(chat_id).await;
             let (pid, was_running) = session_mgr.cancel_task(chat_id).await;
             let msg_txt = if was_running {
                 format!(
@@ -2384,7 +2443,7 @@ mod tests {
     #[test]
     fn callback_payloads_are_validated_before_mutation() {
         assert!(reject_reason("ms:gemini-4-carbon-high").is_none());
-        assert!(reject_reason("ms:gemini-pro-orchestrator-argon").is_none());
+        assert!(reject_reason("ms:gemini-pro-orchestrator-neon").is_none());
         assert!(reject_reason("ms:claude-opus-5-5-high").is_none());
         assert!(reject_reason("ms:default").is_none());
         assert!(reject_reason("ms:gpt-4o").is_some());
@@ -2418,7 +2477,7 @@ mod tests {
     fn all_control_panel_pages_produce_valid_callbacks_under_64_bytes() {
         let mut session = ChatSession::new(
             "/home/user/proj".into(),
-            "gemini-pro-orchestrator-argon".into(),
+            "gemini-pro-orchestrator-neon".into(),
             "accept-edits".into(),
             "high".into(),
         );
@@ -2448,8 +2507,8 @@ mod tests {
             Some(&global_status),
             None,
         );
-        assert!(home_txt.contains("Orchestrator (Argon)"));
-        assert!(home_txt.contains("gemini-pro-orchestrator-argon"));
+        assert!(home_txt.contains("Orchestrator (Neon)"));
+        assert!(home_txt.contains("gemini-pro-orchestrator-neon"));
         assert!(home_txt.contains("TG 1 · QQ 2 · 后台 1 · 槽位 <code>1/2</code>"));
         assert!(home_txt.contains("Credits <code>1250</code>"));
         assert_keyboard_bytes_within_64(&home_kb);

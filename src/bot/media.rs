@@ -5,12 +5,93 @@
 use crate::artifacts;
 use crate::text::{self, looks_sensitive, safe_attachment_name};
 use std::path::{Path, PathBuf};
+use std::pin::Pin;
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::task::{Context, Poll};
 use std::time::Duration;
 use teloxide::net::Download;
 use teloxide::prelude::*;
 use teloxide::types::{ChatAction, ChatId, Document, InputFile, ParseMode};
-use tokio::io::AsyncWriteExt;
+use tokio::io::{AsyncWrite, AsyncWriteExt};
+use tokio_util::sync::CancellationToken;
 use tracing::{debug, error, info, warn};
+
+static DOWNLOAD_TMP_SEQ: AtomicU64 = AtomicU64::new(0);
+
+/// RAII cleanup guard for hidden temp download files so cancelling `tokio::select!` mid-download
+/// never leaves truncated files in `scratch/` to poison subsequent quoted-reply cache lookups.
+struct TempFileGuard {
+    path: Option<PathBuf>,
+}
+
+impl TempFileGuard {
+    fn new(path: PathBuf) -> Self {
+        Self { path: Some(path) }
+    }
+
+    fn disarm(&mut self) {
+        self.path = None;
+    }
+}
+
+impl Drop for TempFileGuard {
+    fn drop(&mut self) {
+        if let Some(path) = self.path.take() {
+            if let Ok(handle) = tokio::runtime::Handle::try_current() {
+                handle.spawn(async move {
+                    let _ = tokio::fs::remove_file(&path).await;
+                });
+            } else {
+                let _ = std::fs::remove_file(&path);
+            }
+        }
+    }
+}
+
+/// Streaming `AsyncWrite` wrapper enforcing a hard byte ceiling during Telegram downloads.
+struct BoundedFileWriter {
+    inner: tokio::fs::File,
+    written: u64,
+    max_bytes: u64,
+}
+
+impl BoundedFileWriter {
+    fn new(inner: tokio::fs::File, max_bytes: u64) -> Self {
+        Self {
+            inner,
+            written: 0,
+            max_bytes,
+        }
+    }
+}
+
+impl AsyncWrite for BoundedFileWriter {
+    fn poll_write(
+        mut self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+        buf: &[u8],
+    ) -> Poll<std::io::Result<usize>> {
+        if self.written.saturating_add(buf.len() as u64) > self.max_bytes {
+            return Poll::Ready(Err(std::io::Error::new(
+                std::io::ErrorKind::InvalidData,
+                format!("附件超过 {} MB 下载上限", self.max_bytes / 1_048_576),
+            )));
+        }
+        let res = Pin::new(&mut self.inner).poll_write(cx, buf);
+        if let Poll::Ready(Ok(n)) = &res {
+            self.written = self.written.saturating_add(*n as u64);
+        }
+        res
+    }
+
+    fn poll_flush(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<std::io::Result<()>> {
+        Pin::new(&mut self.inner).poll_flush(cx)
+    }
+
+    fn poll_shutdown(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<std::io::Result<()>> {
+        Pin::new(&mut self.inner).poll_shutdown(cx)
+    }
+}
 
 pub const MAX_DOWNLOAD_BYTES: u64 = 20 * 1024 * 1024;
 pub const MAX_UPLOAD_BYTES: u64 = 50 * 1024 * 1024;
@@ -225,27 +306,56 @@ async fn download_incoming_to_scratch(
         }
     };
 
-    let mut file_out = match tokio::fs::File::create(&dest_path).await {
+    if over_download_limit(file_info.size) {
+        let mb = f64::from(file_info.size) / 1_048_576.0;
+        warn!(
+            chat_id,
+            file_id = att.file_id,
+            mb,
+            "rejecting oversized attachment reported by get_file"
+        );
+        return Err(format!(
+            "文件大小 {mb:.1} MB 超过 Bot API 单次下载上限 20 MB"
+        ));
+    }
+
+    let tmp_seq = DOWNLOAD_TMP_SEQ.fetch_add(1, Ordering::Relaxed);
+    let tmp_path = scratch_dir.join(format!(".m{msg_id}-{}-{tmp_seq}.tmp", std::process::id()));
+    let mut tmp_guard = TempFileGuard::new(tmp_path.clone());
+
+    let raw_file = match tokio::fs::File::create(&tmp_path).await {
         Ok(file) => file,
         Err(err) => {
-            error!(chat_id, path = %dest_path.display(), error = %err, "cannot create attachment file");
+            error!(chat_id, path = %tmp_path.display(), error = %err, "cannot create temp attachment file");
             return Err(format!("本地写入失败: {err}"));
         }
     };
+    let mut file_out = BoundedFileWriter::new(raw_file, MAX_DOWNLOAD_BYTES);
 
     if let Err(err) = bot.download_file(&file_info.path, &mut file_out).await {
         drop(file_out);
         error!(chat_id, path = %dest_path.display(), error = ?err, "attachment download failed");
-        if let Err(rm_err) = tokio::fs::remove_file(&dest_path).await
-            && rm_err.kind() != std::io::ErrorKind::NotFound
-        {
-            warn!(chat_id, path = %dest_path.display(), error = %rm_err, "failed to clean partial attachment");
-        }
         return Err(format!("{err}"));
     }
 
-    let _ = file_out.flush().await;
+    if let Err(err) = file_out.flush().await {
+        drop(file_out);
+        error!(chat_id, path = %tmp_path.display(), error = %err, "failed to flush attachment file");
+        return Err(format!("本地写入失败: {err}"));
+    }
     drop(file_out);
+
+    if let Err(err) = tokio::fs::rename(&tmp_path, &dest_path).await {
+        error!(
+            chat_id,
+            from = %tmp_path.display(),
+            to = %dest_path.display(),
+            error = %err,
+            "failed to promote downloaded attachment into scratch"
+        );
+        return Err(format!("本地写入失败: {err}"));
+    }
+    tmp_guard.disarm();
 
     let final_path = if att.is_image {
         crate::image_resize::maybe_downscale_image_or_transcode(&dest_path, image_max_edge).await
@@ -531,16 +641,29 @@ fn caption(text_icon: &str, label: &str, file_name: &str) -> String {
     format_file_caption(text_icon, label, file_name)
 }
 
+async fn sleep_retry_after(secs: u32, cancel: &CancellationToken) -> bool {
+    let wait = Duration::from_secs(u64::from(secs) + 1);
+    tokio::select! {
+        biased;
+        () = cancel.cancelled() => false,
+        () = tokio::time::sleep(wait) => true,
+    }
+}
+
 /// Delivers explicitly authorized artifact paths resolved by [`artifacts::collect_explicit_deliverables_async`].
 #[tracing::instrument(skip_all, fields(chat_id = target_chat.0))]
 pub async fn deliver_resolved_artifacts(
     bot: &Bot,
     target_chat: ChatId,
     resolved_paths: &[PathBuf],
+    cancel: &CancellationToken,
 ) {
     let chat_id = target_chat.0;
 
     for resolved in resolved_paths {
+        if cancel.is_cancelled() {
+            return;
+        }
         let file_name = resolved
             .file_name()
             .unwrap_or_default()
@@ -627,9 +750,15 @@ pub async fn deliver_resolved_artifacts(
         let mut send_result =
             send_artifact_via_channel(bot, target_chat, channel, resolved, &file_name).await;
         if let Err(teloxide::RequestError::RetryAfter(secs)) = send_result {
-            tokio::time::sleep(Duration::from_secs(u64::from(secs.seconds()) + 1)).await;
+            if !sleep_retry_after(secs.seconds(), cancel).await {
+                return;
+            }
             send_result =
                 send_artifact_via_channel(bot, target_chat, channel, resolved, &file_name).await;
+        }
+
+        if cancel.is_cancelled() {
+            return;
         }
 
         // If Telegram rejected `sendPhoto` (e.g. extreme aspect ratio or resolution), fall back to
@@ -651,6 +780,23 @@ pub async fn deliver_resolved_artifacts(
                 &file_name,
             )
             .await;
+            if let Err(teloxide::RequestError::RetryAfter(secs)) = send_result {
+                if !sleep_retry_after(secs.seconds(), cancel).await {
+                    return;
+                }
+                send_result = send_artifact_via_channel(
+                    bot,
+                    target_chat,
+                    DeliveryChannel::Document,
+                    resolved,
+                    &file_name,
+                )
+                .await;
+            }
+        }
+
+        if cancel.is_cancelled() {
+            return;
         }
 
         if let Err(err) = send_result {

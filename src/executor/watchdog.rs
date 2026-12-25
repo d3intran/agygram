@@ -1,4 +1,4 @@
-use rustc_hash::FxHashMap;
+use rustc_hash::{FxHashMap, FxHashSet};
 use std::borrow::Cow;
 use std::fmt::Write as _;
 use std::fs;
@@ -415,20 +415,118 @@ struct ProcEntry {
     stime: u64,
 }
 
-/// Performs a deep inspection of all descendant processes and process group members of `root_pid`.
-/// Gathers aggregate CPU ticks, I/O bytes, active process names, and checks for stdin deadlocks.
-#[must_use]
-pub fn inspect_process_tree(root_pid: u32) -> ProcessInspectionResult {
-    let mut metrics = ProcessTreeMetrics::default();
-    let mut stdin_blocked_cmd = None;
-    let mut active_processes: Vec<String> = Vec::new();
+#[inline]
+fn parse_proc_children_pids(content: &str, out: &mut Vec<u32>) {
+    for tok in content.split_ascii_whitespace() {
+        if let Ok(pid) = tok.parse::<u32>() {
+            out.push(pid);
+        }
+    }
+}
 
-    let Ok(entries) = fs::read_dir("/proc") else {
-        return ProcessInspectionResult {
-            metrics,
-            stdin_blocked_command: None,
-            active_process_names: active_processes,
+/// Fast-path process-tree discovery using `/proc/<pid>/task/*/children`, avoiding full `/proc`
+/// directory scans on Linux kernels with `CONFIG_PROC_CHILDREN=y`. Returns `None` if the kernel
+/// does not expose `/proc/<pid>/task/*/children`, signaling fallback to a full `/proc` scan.
+fn collect_tree_via_proc_children(
+    root_pid: u32,
+    path_buf: &mut String,
+    text_buf: &mut String,
+    bytes_buf: &mut Vec<u8>,
+) -> Option<Vec<ProcEntry>> {
+    path_buf.clear();
+    let _ = write!(path_buf, "/proc/{root_pid}/stat");
+    if !read_proc_str_lossy(path_buf, text_buf, bytes_buf) {
+        return Some(Vec::new());
+    }
+    let (state, _ppid, pgrp, utime, stime) = parse_proc_stat(text_buf)?;
+
+    let mut visited: FxHashSet<u32> = FxHashSet::default();
+    let mut entries: Vec<ProcEntry> = Vec::with_capacity(16);
+    let mut queue: Vec<u32> = Vec::with_capacity(16);
+    let mut child_pids: Vec<u32> = Vec::with_capacity(8);
+
+    visited.insert(root_pid);
+    entries.push(ProcEntry {
+        pid: root_pid,
+        pgrp,
+        state,
+        utime,
+        stime,
+    });
+    queue.push(root_pid);
+
+    let mut saw_children_file = false;
+
+    while let Some(cur_pid) = queue.pop() {
+        path_buf.clear();
+        let _ = write!(path_buf, "/proc/{cur_pid}/task");
+        let Ok(tasks) = fs::read_dir(&*path_buf) else {
+            if cur_pid == root_pid {
+                return None;
+            }
+            continue;
         };
+
+        for task_entry in tasks.flatten() {
+            let tid_os = task_entry.file_name();
+            let Some(tid) = tid_os.to_str() else {
+                continue;
+            };
+            if !tid.bytes().all(|b| b.is_ascii_digit()) {
+                continue;
+            }
+
+            path_buf.clear();
+            let _ = write!(path_buf, "/proc/{cur_pid}/task/{tid}/children");
+            if !read_proc_str_lossy(path_buf, text_buf, bytes_buf) {
+                if !saw_children_file && cur_pid == root_pid {
+                    return None;
+                }
+                continue;
+            }
+            saw_children_file = true;
+
+            child_pids.clear();
+            parse_proc_children_pids(text_buf, &mut child_pids);
+            for &child_pid in &child_pids {
+                if !visited.insert(child_pid) {
+                    continue;
+                }
+                path_buf.clear();
+                let _ = write!(path_buf, "/proc/{child_pid}/stat");
+                if !read_proc_str_lossy(path_buf, text_buf, bytes_buf) {
+                    continue;
+                }
+                let Some((c_state, _c_ppid, c_pgrp, c_utime, c_stime)) = parse_proc_stat(text_buf)
+                else {
+                    continue;
+                };
+                entries.push(ProcEntry {
+                    pid: child_pid,
+                    pgrp: c_pgrp,
+                    state: c_state,
+                    utime: c_utime,
+                    stime: c_stime,
+                });
+                queue.push(child_pid);
+            }
+        }
+    }
+
+    if !saw_children_file {
+        return None;
+    }
+    Some(entries)
+}
+
+fn collect_tree_via_full_proc_scan(
+    root_pid: u32,
+    path_buf: &mut String,
+    text_buf: &mut String,
+    bytes_buf: &mut Vec<u8>,
+) -> Vec<ProcEntry> {
+    let Ok(entries) = fs::read_dir("/proc") else {
+        return Vec::new();
     };
 
     let mut proc_table: Vec<ProcEntry> = Vec::with_capacity(256);
@@ -439,10 +537,6 @@ pub fn inspect_process_tree(root_pid: u32) -> ProcessInspectionResult {
     let mut next_sibling: Vec<usize> = Vec::with_capacity(256);
     let mut same_pgrp: Vec<usize> = Vec::new();
 
-    let mut path_buf = String::with_capacity(32);
-    let mut text_buf = String::with_capacity(512);
-    let mut bytes_buf: Vec<u8> = Vec::with_capacity(256);
-
     for entry in entries.flatten() {
         let file_name = entry.file_name();
         let Some(pid) = file_name.to_str().and_then(|s| s.parse::<u32>().ok()) else {
@@ -451,10 +545,10 @@ pub fn inspect_process_tree(root_pid: u32) -> ProcessInspectionResult {
 
         path_buf.clear();
         let _ = write!(path_buf, "/proc/{pid}/stat");
-        if !read_proc_str_lossy(&path_buf, &mut text_buf, &mut bytes_buf) {
+        if !read_proc_str_lossy(path_buf, text_buf, bytes_buf) {
             continue;
         }
-        let Some((state, ppid, pgrp, utime, stime)) = parse_proc_stat(&text_buf) else {
+        let Some((state, ppid, pgrp, utime, stime)) = parse_proc_stat(text_buf) else {
             continue;
         };
 
@@ -507,10 +601,47 @@ pub fn inspect_process_tree(root_pid: u32) -> ProcessInspectionResult {
         }
     }
 
-    metrics.process_count = tree_indices.len();
-
+    let mut out = Vec::with_capacity(tree_indices.len());
     for idx in tree_indices {
-        let entry = &proc_table[idx];
+        let e = &proc_table[idx];
+        out.push(ProcEntry {
+            pid: e.pid,
+            pgrp: e.pgrp,
+            state: e.state,
+            utime: e.utime,
+            stime: e.stime,
+        });
+    }
+    out
+}
+
+/// Performs a deep inspection of all descendant processes and process group members of `root_pid`.
+/// Walks `/proc/<pid>/task/*/children` first and falls back to a full `/proc` scan only when
+/// `children` files are unavailable.
+#[must_use]
+pub fn inspect_process_tree(root_pid: u32) -> ProcessInspectionResult {
+    let mut metrics = ProcessTreeMetrics::default();
+    let mut stdin_blocked_cmd = None;
+    let mut active_processes: Vec<String> = Vec::new();
+
+    let mut path_buf = String::with_capacity(64);
+    let mut text_buf = String::with_capacity(512);
+    let mut bytes_buf: Vec<u8> = Vec::with_capacity(256);
+
+    let tree_entries =
+        collect_tree_via_proc_children(root_pid, &mut path_buf, &mut text_buf, &mut bytes_buf)
+            .unwrap_or_else(|| {
+                collect_tree_via_full_proc_scan(
+                    root_pid,
+                    &mut path_buf,
+                    &mut text_buf,
+                    &mut bytes_buf,
+                )
+            });
+
+    metrics.process_count = tree_entries.len();
+
+    for entry in &tree_entries {
         let pid = entry.pid;
         metrics.total_cpu_ticks = metrics
             .total_cpu_ticks
@@ -673,6 +804,16 @@ mod tests {
         assert!(!is_stdin_waiting("epoll_wait", 'S'));
         assert!(!is_stdin_waiting("futex_wait", 'S'));
         assert!(!is_stdin_waiting("n_tty_read", 'R'));
+    }
+
+    #[test]
+    fn test_parse_proc_children_pids() {
+        let mut out = Vec::new();
+        parse_proc_children_pids("100 205  301\n", &mut out);
+        assert_eq!(out, vec![100, 205, 301]);
+        out.clear();
+        parse_proc_children_pids("  \n", &mut out);
+        assert!(out.is_empty());
     }
 
     #[test]

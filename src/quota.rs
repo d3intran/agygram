@@ -13,7 +13,7 @@ use std::time::{Duration, Instant};
 use thiserror::Error;
 use tokio::sync::{Mutex, RwLock};
 
-const AGY_USER_AGENT: &str = "AntigravityCLI/1.5.29";
+const AGY_USER_AGENT: &str = "AntigravityCLI/1.6.4";
 
 /// Both `/usage` and the interactive status card hit the quota endpoints, so a few rapid clicks
 /// used to mean a fresh upstream request every time. 5-minute TTL keeps 5h/weekly quotas fresh
@@ -401,10 +401,19 @@ pub fn token_needs_refresh(expiry: Option<&str>, now: DateTime<Utc>, margin_secs
     }
 }
 
-/// A response is only usable when at least one model group carries at least one bucket.
+/// A response is usable when at least one model group carries buckets or non-empty
+/// display/description metadata (e.g. bucket-less shared-pool Workspace/PAYG groups in `agy 1.5.30+`).
 #[must_use]
 pub fn has_quota_data(resp: &QuotaSummaryResponse) -> bool {
-    resp.groups.iter().any(|g| !g.buckets.is_empty())
+    resp.groups.iter().any(|g| {
+        !g.buckets.is_empty()
+            || g.display_name
+                .as_deref()
+                .is_some_and(|s| !s.trim().is_empty())
+            || g.description
+                .as_deref()
+                .is_some_and(|s| !s.trim().is_empty())
+    })
 }
 
 fn push_unique_token_candidates(home: &Path, seen: &mut HashSet<PathBuf>, out: &mut Vec<PathBuf>) {
@@ -517,6 +526,15 @@ fn render_quota_panel(
             }
         }
         output.push('\n');
+
+        if group.buckets.is_empty() && group.description.is_none() {
+            if html {
+                output.push_str("  <i>Quota managed by workspace plan</i>\n\n");
+            } else {
+                output.push_str("  Quota managed by workspace plan\n\n");
+            }
+            continue;
+        }
 
         for bucket in &group.buckets {
             let b_name = bucket.display_name.as_deref().unwrap_or("Limit Remaining");
@@ -1141,7 +1159,10 @@ impl QuotaFetcher {
                 let email = Self::read_cached_email_readonly()
                     .await
                     .unwrap_or_else(|| "Authenticated CLI".to_string());
-                let credits = Self::fetch_cached_credits(force_refresh).await;
+                // Honor CREDITS_CACHE_TTL even during manual quota force_refresh so routine
+                // `/quota` refreshes do not spawn a second ~200 MB `/credits` subprocess while
+                // credits are still fresh.
+                let credits = Self::fetch_cached_credits(false).await;
                 (summary, email, credits)
             }
             Err(cli_err) => {
@@ -1325,10 +1346,14 @@ mod tests {
         let empty: QuotaSummaryResponse = serde_json::from_str(r#"{"groups": []}"#).unwrap();
         assert!(!has_quota_data(&empty));
 
-        let empty_buckets: QuotaSummaryResponse =
+        let blank_group: QuotaSummaryResponse =
+            serde_json::from_str(r#"{"groups": [{"displayName": "  ", "buckets": []}]}"#).unwrap();
+        assert!(!has_quota_data(&blank_group));
+
+        let workspace_payg_group: QuotaSummaryResponse =
             serde_json::from_str(r#"{"groups": [{"displayName": "Gemini", "buckets": []}]}"#)
                 .unwrap();
-        assert!(!has_quota_data(&empty_buckets));
+        assert!(has_quota_data(&workspace_payg_group));
 
         let no_field: QuotaSummaryResponse =
             serde_json::from_str(r#"{"description": "x"}"#).unwrap();
@@ -1655,7 +1680,7 @@ mod tests {
 
     #[test]
     fn parse_quota_cli_output_supports_usage_envelope_and_direct_shape() {
-        assert_eq!(AGY_USER_AGENT, "AntigravityCLI/1.5.29");
+        assert_eq!(AGY_USER_AGENT, "AntigravityCLI/1.6.4");
 
         let usage_envelope = br#"{
             "conversation_id": "",

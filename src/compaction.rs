@@ -123,11 +123,23 @@ struct CompactExecutionPlan {
     auto_compact_override_tokens: Option<u64>,
 }
 
+fn is_quota_sensitive_compact_model(model: &str, effort: &str) -> bool {
+    let lower_m = model.trim().to_ascii_lowercase();
+    let lower_e = effort.trim().to_ascii_lowercase();
+    lower_m.contains("opus")
+        || lower_m.ends_with("-xhigh")
+        || lower_m.ends_with("-max")
+        || (lower_m.is_empty() && matches!(lower_e.as_str(), "xhigh" | "max"))
+}
+
 fn compact_plan_uses_warm_persistent(
     has_idle: bool,
     warm_profile: Option<&crate::executor::persistent::WorkerLaunchProfile>,
 ) -> bool {
-    has_idle && warm_profile.is_some_and(|p| !p.disable_slash_commands)
+    has_idle
+        && warm_profile.is_some_and(|p| {
+            !p.disable_slash_commands && !is_quota_sensitive_compact_model(&p.model, &p.effort)
+        })
 }
 
 /// Evaluates whether Tier-1 or Tier-2 idle-decay background compaction should be scheduled.
@@ -785,6 +797,30 @@ mod tests {
         assert!(
             !compact_plan_uses_warm_persistent(true, Some(&profile)),
             "warm worker launched with --disable-slash-commands cannot run /compact"
+        );
+
+        // Quota-sensitive Opus / XHigh warm workers fall back to low-cost Print /compact.
+        profile.disable_slash_commands = false;
+        profile.model = "gemini-4-neon-xhigh".to_string();
+        assert!(
+            !compact_plan_uses_warm_persistent(true, Some(&profile)),
+            "xhigh warm worker must not spend xhigh quota on background /compact"
+        );
+        profile.model = "claude-opus-5-5-high".to_string();
+        assert!(
+            !compact_plan_uses_warm_persistent(true, Some(&profile)),
+            "Opus warm worker must not spend Opus quota on background /compact"
+        );
+        profile.model = String::new();
+        profile.effort = "xhigh".to_string();
+        assert!(
+            !compact_plan_uses_warm_persistent(true, Some(&profile)),
+            "default model with xhigh effort must avoid warm background /compact"
+        );
+        profile.effort = "high".to_string();
+        assert!(
+            compact_plan_uses_warm_persistent(true, Some(&profile)),
+            "default model with high effort and slash enabled reuses warm worker"
         );
     }
 }

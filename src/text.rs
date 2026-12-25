@@ -1777,18 +1777,29 @@ pub(crate) fn parse_markdown(raw: &str) -> MdDocument {
                 if trimmed.starts_with('<') && parse_inline_html_tag(trimmed).is_some() {
                     // Handle standalone inline HTML blocks like `<u>text</u>` or `<tg-spoiler>...</tg-spoiler>`.
                     let synthetic = format!("x {trimmed}");
-                    let mut inner_doc = parse_markdown(&synthetic);
-                    if let Some(MdBlock::Paragraph(mut inlines)) = inner_doc.blocks.pop() {
-                        if let Some(MdInline::Text(first)) = inlines.first_mut()
-                            && let Some(stripped) = first.strip_prefix("x ")
-                        {
-                            *first = stripped.to_string();
-                            if first.is_empty() {
-                                inlines.remove(0);
+                    let inner_doc = parse_markdown(&synthetic);
+                    for (idx, block) in inner_doc.blocks.into_iter().enumerate() {
+                        match block {
+                            MdBlock::Paragraph(mut inlines) if idx == 0 => {
+                                if let Some(MdInline::Text(first)) = inlines.first_mut()
+                                    && let Some(stripped) = first.strip_prefix("x ")
+                                {
+                                    *first = stripped.to_string();
+                                    if first.is_empty() {
+                                        inlines.remove(0);
+                                    }
+                                }
+                                if !inlines.is_empty() {
+                                    push_block(
+                                        &mut block_stack,
+                                        MdBlock::Paragraph(inlines),
+                                        has_spoilers,
+                                    );
+                                }
                             }
-                        }
-                        if !inlines.is_empty() {
-                            push_block(&mut block_stack, MdBlock::Paragraph(inlines), has_spoilers);
+                            other => {
+                                push_block(&mut block_stack, other, has_spoilers);
+                            }
                         }
                     }
                     continue;
@@ -2530,5 +2541,31 @@ mod tests {
         assert_eq!(levenshtein_distance("efort", "effort"), 1);
         assert_eq!(levenshtein_distance("stauts", "status"), 2);
         assert_eq!(levenshtein_distance("你好", "你们"), 1);
+    }
+
+    #[test]
+    fn html_inline_block_preserves_multiple_paragraphs() {
+        let doc = parse_markdown("<u>first paragraph\n\nsecond paragraph</u>");
+        assert!(
+            doc.blocks.len() >= 2,
+            "expected all blocks preserved, got {:?}",
+            doc.blocks
+        );
+        let first_text = match &doc.blocks[0] {
+            MdBlock::Paragraph(inlines) => inlines_to_plain_text(inlines),
+            other => panic!("expected first block to be paragraph, got {other:?}"),
+        };
+        assert!(
+            first_text.contains("first paragraph") && !first_text.starts_with("x "),
+            "unexpected first paragraph: {first_text:?}"
+        );
+        let second_text = match &doc.blocks[1] {
+            MdBlock::Paragraph(inlines) => inlines_to_plain_text(inlines),
+            other => panic!("expected second block to be paragraph, got {other:?}"),
+        };
+        assert!(
+            second_text.contains("second paragraph"),
+            "unexpected second paragraph: {second_text:?}"
+        );
     }
 }

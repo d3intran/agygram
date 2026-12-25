@@ -97,6 +97,10 @@ pub struct ChatSession {
     /// so subsequent turns never kill still-running subagents or scheduled follow-ups.
     #[serde(skip)]
     pub detached_pids: Vec<(u64, u32)>,
+    /// Detached background turn generations still streaming follow-ups (tracks detached turns
+    /// independently of whether a PID was recorded, cleared only on stream EOF or explicit cancel).
+    #[serde(skip)]
+    pub detached_generations: Vec<u64>,
     /// Monotonic turn token. Only the task holding the current generation may write session
     /// state, so an interrupted task cannot clobber the turn that already replaced it.
     #[serde(skip)]
@@ -166,6 +170,12 @@ pub struct ChatSession {
     /// True once the Telegram interactive widget guide has been injected in the current compaction epoch.
     #[serde(default)]
     pub last_widget_guide_injected: bool,
+    /// Post-compaction SQLite DB size in bytes from the most recent idle maintenance compaction.
+    #[serde(default)]
+    pub last_compacted_size_bytes: Option<u64>,
+    /// UNIX timestamp (seconds) of the most recent idle maintenance DB compaction for this conversation.
+    #[serde(default)]
+    pub last_compacted_unix: Option<i64>,
     /// Wall-clock UNIX timestamp (seconds) of the last session activity (used for 90-day stale pruning).
     #[serde(default)]
     pub last_active_unix_secs: u64,
@@ -210,6 +220,7 @@ impl ChatSession {
             is_first_turn: true,
             active_pid: None,
             detached_pids: Vec::new(),
+            detached_generations: Vec::new(),
             generation: 0,
             conversation_epoch: 0,
             turn_started_epoch: 0,
@@ -236,6 +247,8 @@ impl ChatSession {
             last_auto_compact_attempt_turn: None,
             last_voice_guide_injected: false,
             last_widget_guide_injected: false,
+            last_compacted_size_bytes: None,
+            last_compacted_unix: None,
             last_active_unix_secs: now_unix_secs(),
             session_start_time: now,
             last_active_time: now,
@@ -267,6 +280,33 @@ pub fn resolve_user_path(input_path: &str, current_workspace: &str) -> PathBuf {
         } else if let Some(home) = dirs::home_dir() {
             let home_relative = home.join(&expanded);
             if home_relative.exists() {
+                home_relative
+            } else {
+                ws_relative
+            }
+        } else {
+            ws_relative
+        }
+    }
+}
+
+/// Async counterpart of [`resolve_user_path`] using non-blocking `tokio::fs::try_exists`.
+pub async fn resolve_user_path_async(input_path: &str, current_workspace: &str) -> PathBuf {
+    let trimmed = input_path.trim();
+    if trimmed.is_empty() {
+        return PathBuf::from(current_workspace);
+    }
+
+    let expanded = expand_tilde(trimmed);
+    if expanded.is_absolute() {
+        expanded
+    } else {
+        let ws_relative = PathBuf::from(current_workspace).join(&expanded);
+        if tokio::fs::try_exists(&ws_relative).await.unwrap_or(false) {
+            ws_relative
+        } else if let Some(home) = dirs::home_dir() {
+            let home_relative = home.join(&expanded);
+            if tokio::fs::try_exists(&home_relative).await.unwrap_or(false) {
                 home_relative
             } else {
                 ws_relative
@@ -662,18 +702,24 @@ fn is_stale_default_session(
         && sess.orchestrator_executor.is_none()
 }
 
-async fn save_sessions_snapshot(
+/// Writes a serialized snapshot of `sessions` atomically to `storage_path`.
+/// Callers MUST hold `save_lock` across both checking/clearing `save_dirty` and calling this.
+async fn write_sessions_snapshot_locked(
     sessions: &RwLock<FxHashMap<i64, ChatSession>>,
-    save_lock: &Mutex<()>,
     storage_path: &Path,
 ) {
-    let _save_guard = save_lock.lock().await;
     let data = {
         let map = sessions.read().await;
         serde_json::to_vec(&*map)
     };
 
-    let Ok(bytes) = data else { return };
+    let bytes = match data {
+        Ok(b) => b,
+        Err(err) => {
+            error!("会话序列化失败 ({}): {:?}", storage_path.display(), err);
+            return;
+        }
+    };
 
     let tmp_path = storage_path.with_file_name(format!(
         "sessions.tmp-{}-{}",
@@ -700,26 +746,94 @@ async fn save_sessions_snapshot(
     }
 }
 
+fn apply_reset_conversation_fields(session: &mut ChatSession) {
+    session.conversation_epoch += 1;
+    session.conversation_id = None;
+    session.pending_cancel_notice = false;
+    session.is_first_turn = true;
+    session.turn_count = 0;
+    session.total_input_chars = 0;
+    session.total_output_chars = 0;
+    session.total_input_tokens = 0;
+    session.total_output_tokens = 0;
+    session.total_thinking_tokens = 0;
+    session.total_cache_read_tokens = 0;
+    session.total_duration_seconds = 0.0;
+    session.last_reported_conv_id = None;
+    session.conv_base_input_tokens = 0;
+    session.conv_base_output_tokens = 0;
+    session.conv_base_thinking_tokens = 0;
+    session.conv_base_cache_read_tokens = 0;
+    session.conv_base_duration_seconds = 0.0;
+    session.last_turn_input_tokens = 0;
+    session.last_context_tokens = 0;
+    session.last_system_prompt_hash = None;
+    session.last_compact_hint_turn = 0;
+    session.last_compact_hint_tokens = 0;
+    session.last_auto_compact_turn = None;
+    session.last_auto_compact_attempt_turn = None;
+    session.last_voice_guide_injected = false;
+    session.last_widget_guide_injected = false;
+    session.last_compacted_size_bytes = None;
+    session.last_compacted_unix = None;
+    let now = Instant::now();
+    session.session_start_time = now;
+    session.last_active_time = now;
+    session.last_active_unix_secs = now_unix_secs();
+}
+
+fn apply_resume_conversation_fields(session: &mut ChatSession, clean_conv: Option<String>) {
+    session.conversation_epoch += 1;
+    session.pending_cancel_notice = false;
+    session.is_first_turn = false;
+    session.conversation_id = clean_conv;
+    session.turn_count = 0;
+    session.total_input_chars = 0;
+    session.total_output_chars = 0;
+    session.last_reported_conv_id = None;
+    session.conv_base_input_tokens = 0;
+    session.conv_base_output_tokens = 0;
+    session.conv_base_thinking_tokens = 0;
+    session.conv_base_cache_read_tokens = 0;
+    session.conv_base_duration_seconds = 0.0;
+    session.last_turn_input_tokens = 0;
+    session.last_context_tokens = 0;
+    session.last_system_prompt_hash = None;
+    session.last_compact_hint_turn = 0;
+    session.last_compact_hint_tokens = 0;
+    session.last_auto_compact_turn = None;
+    session.last_auto_compact_attempt_turn = None;
+    session.last_voice_guide_injected = false;
+    session.last_widget_guide_injected = false;
+    session.last_compacted_size_bytes = None;
+    session.last_compacted_unix = None;
+    session.total_input_tokens = 0;
+    session.total_output_tokens = 0;
+    session.total_thinking_tokens = 0;
+    session.total_cache_read_tokens = 0;
+    session.total_duration_seconds = 0.0;
+    session.last_active_time = Instant::now();
+    session.last_active_unix_secs = now_unix_secs();
+}
+
 impl SessionManager {
     /// Creates a [`SessionManager`] from [`Config`] and automatically migrates any legacy QQ
     /// session IDs matching configured whitelists on load.
     #[must_use]
     pub fn from_config(config: &Config) -> Self {
         let storage_path = Config::get_config_dir().join("sessions.json");
-        Self::load_from_storage(
+        Self::load_from_storage_with_qq_defaults(
             storage_path,
             config.get_valid_workspace(),
             config.default_model.clone(),
             config.default_mode.clone(),
             config.default_effort.clone(),
+            config.effective_qq_model().to_string(),
+            config.effective_qq_effort().to_string(),
             &config.qq_allowed_openids,
             &config.qq_allowed_groups,
         )
         .with_max_concurrent_agy(config.max_concurrent_agy)
-        .with_qq_defaults(
-            config.effective_qq_model().to_string(),
-            config.effective_qq_effort().to_string(),
-        )
     }
 
     /// Configures the global maximum concurrent `agy` subprocess limit (`0` = unlimited).
@@ -747,6 +861,36 @@ impl SessionManager {
         default_model: String,
         default_mode: String,
         default_effort: String,
+        qq_openids: &[String],
+        qq_groups: &[String],
+    ) -> Self {
+        let qq_default_model = default_model.clone();
+        let qq_default_effort = default_effort.clone();
+        Self::load_from_storage_with_qq_defaults(
+            storage_path,
+            default_workspace,
+            default_model,
+            default_mode,
+            default_effort,
+            qq_default_model,
+            qq_default_effort,
+            qq_openids,
+            qq_groups,
+        )
+    }
+
+    /// Loads persisted sessions from `storage_path` with explicit per-channel QQ defaults so
+    /// stale-session pruning checks channel-appropriate defaults on startup.
+    #[allow(clippy::too_many_arguments)]
+    #[must_use]
+    pub fn load_from_storage_with_qq_defaults(
+        storage_path: PathBuf,
+        default_workspace: String,
+        default_model: String,
+        default_mode: String,
+        default_effort: String,
+        qq_default_model: String,
+        qq_default_effort: String,
         qq_openids: &[String],
         qq_groups: &[String],
     ) -> Self {
@@ -814,14 +958,19 @@ impl SessionManager {
                     }
 
                     let pre_prune = loaded.len();
-                    loaded.retain(|_, sess| {
+                    loaded.retain(|&chat_id, sess| {
+                        let (chan_model, chan_effort) = if is_qq_chat_id(chat_id) {
+                            (qq_default_model.as_str(), qq_default_effort.as_str())
+                        } else {
+                            (default_model.as_str(), default_effort.as_str())
+                        };
                         !is_stale_default_session(
                             sess,
                             now_secs,
                             &default_workspace,
-                            &default_model,
+                            chan_model,
                             &default_mode,
-                            &default_effort,
+                            chan_effort,
                         )
                     });
                     let pruned_stale = pre_prune.saturating_sub(loaded.len());
@@ -849,20 +998,36 @@ impl SessionManager {
                     info!("已恢复持久化会话数据: {} 个会话", loaded.len());
                     initial_map = loaded;
                 }
-                // This used to be swallowed silently, so any schema drift reset every
-                // session with no trace in the log.
-                Err(err) => error!(
-                    "会话文件 {} 解析失败，本次以空会话启动: {:?}",
-                    storage_path.display(),
-                    err
-                ),
+                // Preserve the corrupt file under a timestamped backup so subsequent mutations
+                // never silently overwrite recoverable session data.
+                Err(err) => {
+                    let orig_name = storage_path
+                        .file_name()
+                        .and_then(|n| n.to_str())
+                        .unwrap_or("sessions.json");
+                    let backup_path =
+                        storage_path.with_file_name(format!("{orig_name}.corrupt.{now_secs}"));
+                    match std::fs::rename(&storage_path, &backup_path) {
+                        Ok(()) => error!(
+                            "会话文件 {} 解析失败，已备份损坏文件至 {} 并以空会话启动: {:?}",
+                            storage_path.display(),
+                            backup_path.display(),
+                            err
+                        ),
+                        Err(rename_err) => error!(
+                            "会话文件 {} 解析失败（且备份至 {} 失败: {:?}），本次以空会话启动: {:?}",
+                            storage_path.display(),
+                            backup_path.display(),
+                            rename_err,
+                            err
+                        ),
+                    }
+                }
             },
             Err(err) if err.kind() == std::io::ErrorKind::NotFound => {}
             Err(err) => error!("无法读取会话文件 {}: {:?}", storage_path.display(), err),
         }
 
-        let qq_default_model = default_model.clone();
-        let qq_default_effort = default_effort.clone();
         Self {
             sessions: Arc::new(RwLock::new(initial_map)),
             save_lock: Arc::new(Mutex::new(())),
@@ -946,11 +1111,6 @@ impl SessionManager {
         changed
     }
 
-    /// Persist the session map immediately through a uniquely named temp file, serialized by `save_lock`.
-    async fn save_to_disk(&self) {
-        save_sessions_snapshot(&self.sessions, &self.save_lock, &self.storage_path).await;
-    }
-
     /// Marks session state dirty and wakes a single debounced background persistence task so reply
     /// delivery never blocks on `fdatasync` and back-to-back mutations coalesce into one write.
     fn schedule_save(&self) {
@@ -970,11 +1130,15 @@ impl SessionManager {
                     loop {
                         save_notify.notified().await;
                         tokio::time::sleep(Duration::from_millis(SAVE_DEBOUNCE_MS)).await;
-                        while save_dirty.swap(false, Ordering::AcqRel) {
+                        loop {
+                            let _guard = save_lock.lock().await;
+                            if !save_dirty.swap(false, Ordering::AcqRel) {
+                                break;
+                            }
                             let Some(sessions_arc) = sessions_weak.upgrade() else {
                                 return;
                             };
-                            save_sessions_snapshot(&sessions_arc, &save_lock, &storage_path).await;
+                            write_sessions_snapshot_locked(&sessions_arc, &storage_path).await;
                         }
                         if sessions_weak.strong_count() == 0 {
                             return;
@@ -991,10 +1155,9 @@ impl SessionManager {
     /// Flushes any dirty session state to disk immediately (and waits for any in-flight background
     /// persistence write to finish). Called automatically by [`SessionManager::shutdown_all_processes`].
     pub async fn flush_to_disk(&self) {
+        let _guard = self.save_lock.lock().await;
         if self.save_dirty.swap(false, Ordering::AcqRel) {
-            self.save_to_disk().await;
-        } else {
-            let _guard = self.save_lock.lock().await;
+            write_sessions_snapshot_locked(&self.sessions, &self.storage_path).await;
         }
     }
 
@@ -1383,10 +1546,35 @@ impl SessionManager {
         Self::generation_is_current(&map, chat_id, generation)
     }
 
+    /// Returns the current `conversation_epoch` for `chat_id` (`0` if not yet created).
+    pub async fn conversation_epoch(&self, chat_id: i64) -> u64 {
+        let map = self.sessions.read().await;
+        map.get(&chat_id).map_or(0, |s| s.conversation_epoch)
+    }
+
+    /// Returns `true` while a detached background turn (`generation`) still belongs to the
+    /// active conversation epoch and has not been explicitly cancelled by `/cancel`, `/new`,
+    /// `/resume`, or daemon shutdown — even after a subsequent user Turn 2 increments `generation`.
+    pub async fn is_detached_turn_active(
+        &self,
+        chat_id: i64,
+        generation: u64,
+        expected_epoch: u64,
+    ) -> bool {
+        let map = self.sessions.read().await;
+        map.get(&chat_id).is_some_and(|session| {
+            session.conversation_epoch == expected_epoch
+                && (session.generation == generation
+                    || session.detached_pids.iter().any(|&(g, _)| g == generation)
+                    || session.detached_generations.contains(&generation))
+        })
+    }
+
     pub async fn clear_detached_pid(&self, chat_id: i64, generation: u64) {
         let mut map = self.sessions.write().await;
         if let Some(session) = map.get_mut(&chat_id) {
             session.detached_pids.retain(|&(g, _)| g != generation);
+            session.detached_generations.retain(|&g| g != generation);
             if session.generation == generation {
                 session.active_pid = None;
             }
@@ -1449,41 +1637,89 @@ impl SessionManager {
 
     pub async fn reset_conversation(&self, chat_id: i64) {
         self.cancel_pending_bg_compact(chat_id);
-        self.mutate_and_save(chat_id, false, |session| {
-            session.conversation_epoch += 1;
-            session.conversation_id = None;
-            session.pending_cancel_notice = false;
-            session.is_first_turn = true;
-            session.turn_count = 0;
-            session.total_input_chars = 0;
-            session.total_output_chars = 0;
-            session.total_input_tokens = 0;
-            session.total_output_tokens = 0;
-            session.total_thinking_tokens = 0;
-            session.total_cache_read_tokens = 0;
-            session.total_duration_seconds = 0.0;
-            session.last_reported_conv_id = None;
-            session.conv_base_input_tokens = 0;
-            session.conv_base_output_tokens = 0;
-            session.conv_base_thinking_tokens = 0;
-            session.conv_base_cache_read_tokens = 0;
-            session.conv_base_duration_seconds = 0.0;
-            session.last_turn_input_tokens = 0;
-            session.last_context_tokens = 0;
-            session.last_system_prompt_hash = None;
-            session.last_compact_hint_turn = 0;
-            session.last_compact_hint_tokens = 0;
-            session.last_auto_compact_turn = None;
-            session.last_auto_compact_attempt_turn = None;
-            session.last_voice_guide_injected = false;
-            session.last_widget_guide_injected = false;
-            let now = Instant::now();
-            session.session_start_time = now;
-            session.last_active_time = now;
-            session.last_active_unix_secs = now_unix_secs();
-        })
-        .await;
+        self.mutate_and_save(chat_id, false, apply_reset_conversation_fields)
+            .await;
         crate::executor::evict_chat_worker(chat_id).await;
+    }
+
+    /// Atomically cancels any active foreground/detached turns for `chat_id` and resets the
+    /// conversation state under a single write lock so no concurrent incoming message can claim
+    /// the old `conversation_id` in between.
+    pub async fn cancel_and_reset_conversation(&self, chat_id: i64) -> (Option<u32>, bool) {
+        self.cancel_pending_bg_compact(chat_id);
+        let (existed, was_flag_running, fg_pid, detached_pids) = {
+            let mut map = self.sessions.write().await;
+            let Some(session) = map.get_mut(&chat_id) else {
+                return (None, false);
+            };
+            let was_flag_running = session.is_running;
+            let fg_pid = session.active_pid.take();
+            let detached_pids: Vec<u32> = session
+                .detached_pids
+                .drain(..)
+                .map(|(_, pid)| pid)
+                .collect();
+            session.detached_generations.clear();
+            session.generation += 1;
+            session.is_running = false;
+            session.is_bg_compacting = false;
+            apply_reset_conversation_fields(session);
+            (true, was_flag_running, fg_pid, detached_pids)
+        };
+
+        if was_flag_running {
+            self.notify_turn_released(chat_id);
+        }
+
+        let (reported_pid, any_live) = Self::signal_cancelled_pids(fg_pid, detached_pids);
+        crate::executor::evict_chat_worker(chat_id).await;
+        if existed {
+            self.schedule_save();
+        }
+        (reported_pid, was_flag_running || any_live)
+    }
+
+    /// Atomically cancels any active foreground/detached turns for `chat_id` and binds the
+    /// conversation to `conv_id` (`None` = `-c/--continue`) under a single write lock so no
+    /// concurrent incoming message can slip in between cancel and resume.
+    pub async fn cancel_and_resume_conversation(
+        &self,
+        chat_id: i64,
+        conv_id: Option<String>,
+    ) -> (Option<u32>, bool) {
+        self.cancel_pending_bg_compact(chat_id);
+        let clean_conv = conv_id.and_then(|s| {
+            let trimmed = s.trim();
+            (!trimmed.is_empty()).then(|| trimmed.to_string())
+        });
+        let (was_flag_running, fg_pid, detached_pids) = {
+            let mut map = self.sessions.write().await;
+            let session = map
+                .entry(chat_id)
+                .or_insert_with(|| self.create_default_session_for(chat_id));
+            let was_flag_running = session.is_running;
+            let fg_pid = session.active_pid.take();
+            let detached_pids: Vec<u32> = session
+                .detached_pids
+                .drain(..)
+                .map(|(_, pid)| pid)
+                .collect();
+            session.detached_generations.clear();
+            session.generation += 1;
+            session.is_running = false;
+            session.is_bg_compacting = false;
+            apply_resume_conversation_fields(session, clean_conv);
+            (was_flag_running, fg_pid, detached_pids)
+        };
+
+        if was_flag_running {
+            self.notify_turn_released(chat_id);
+        }
+
+        let (reported_pid, any_live) = Self::signal_cancelled_pids(fg_pid, detached_pids);
+        crate::executor::evict_chat_worker(chat_id).await;
+        self.schedule_save();
+        (reported_pid, was_flag_running || any_live)
     }
 
     /// Returns all Telegram `(chat_id, conversation_id)` pairs for sessions that are currently idle
@@ -1523,6 +1759,7 @@ impl SessionManager {
 
     /// Returns all `(chat_id, conversation_id)` pairs tracked across both Telegram and QQ
     /// sessions for targeted idle DB compaction maintenance.
+    #[allow(dead_code)]
     pub async fn get_tracked_conversation_ids(&self) -> Vec<(i64, String)> {
         let map = self.sessions.read().await;
         map.iter()
@@ -1536,6 +1773,51 @@ impl SessionManager {
             .collect()
     }
 
+    /// Returns all `(chat_id, conversation_id, last_compacted_size_bytes, last_compacted_unix)`
+    /// tuples tracked across Telegram and QQ sessions so idle DB compaction persists across
+    /// daemon restarts.
+    pub async fn get_tracked_conversations_with_compaction(
+        &self,
+    ) -> Vec<(i64, String, Option<u64>, Option<i64>)> {
+        let map = self.sessions.read().await;
+        map.iter()
+            .filter_map(|(&chat_id, s)| {
+                s.conversation_id
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|cid| !cid.is_empty() && crate::models::is_safe_cli_value(cid))
+                    .map(|cid| {
+                        (
+                            chat_id,
+                            cid.to_string(),
+                            s.last_compacted_size_bytes,
+                            s.last_compacted_unix,
+                        )
+                    })
+            })
+            .collect()
+    }
+
+    /// Persists post-compaction DB metadata (`size_bytes`, `compacted_unix`) onto every session
+    /// currently referencing `conv_id`.
+    pub async fn record_db_compaction(&self, conv_id: &str, size_bytes: u64, compacted_unix: i64) {
+        let updated = {
+            let mut map = self.sessions.write().await;
+            let mut any = false;
+            for session in map.values_mut() {
+                if session.conversation_id.as_deref().map(str::trim) == Some(conv_id) {
+                    session.last_compacted_size_bytes = Some(size_bytes);
+                    session.last_compacted_unix = Some(compacted_unix);
+                    any = true;
+                }
+            }
+            any
+        };
+        if updated {
+            self.schedule_save();
+        }
+    }
+
     pub async fn resume_conversation(&self, chat_id: i64, conv_id: Option<String>) {
         self.cancel_pending_bg_compact(chat_id);
         let clean_conv = conv_id.and_then(|s| {
@@ -1543,33 +1825,7 @@ impl SessionManager {
             (!trimmed.is_empty()).then(|| trimmed.to_string())
         });
         self.mutate_and_save(chat_id, true, |session| {
-            session.conversation_epoch += 1;
-            session.pending_cancel_notice = false;
-            session.is_first_turn = false;
-            session.conversation_id = clean_conv;
-            session.turn_count = 0;
-            session.total_input_chars = 0;
-            session.total_output_chars = 0;
-            session.last_reported_conv_id = None;
-            session.conv_base_input_tokens = 0;
-            session.conv_base_output_tokens = 0;
-            session.conv_base_thinking_tokens = 0;
-            session.conv_base_cache_read_tokens = 0;
-            session.conv_base_duration_seconds = 0.0;
-            session.last_turn_input_tokens = 0;
-            session.last_context_tokens = 0;
-            session.last_system_prompt_hash = None;
-            session.last_compact_hint_turn = 0;
-            session.last_compact_hint_tokens = 0;
-            session.last_auto_compact_turn = None;
-            session.last_auto_compact_attempt_turn = None;
-            session.last_voice_guide_injected = false;
-            session.last_widget_guide_injected = false;
-            session.total_input_tokens = 0;
-            session.total_output_tokens = 0;
-            session.total_thinking_tokens = 0;
-            session.total_cache_read_tokens = 0;
-            session.total_duration_seconds = 0.0;
+            apply_resume_conversation_fields(session, clean_conv);
         })
         .await;
         crate::executor::evict_chat_worker(chat_id).await;
@@ -1590,7 +1846,8 @@ impl SessionManager {
                 return;
             };
             let is_relevant = session.generation == generation
-                || (session.detached_pids.iter().any(|&(g, _)| g == generation)
+                || ((session.detached_pids.iter().any(|&(g, _)| g == generation)
+                    || session.detached_generations.contains(&generation))
                     && session.conversation_id.is_some());
             if !is_relevant {
                 return;
@@ -1646,16 +1903,18 @@ impl SessionManager {
                 return None;
             }
             // A `/new` or `/resume` issued while this turn was in flight owns the conversation
-            // identity now; don't resurrect the id this turn started with.
+            // identity now; don't resurrect the id or corrupt counters of the new conversation.
             let conversation_switched = session.conversation_epoch != session.turn_started_epoch;
 
-            session.turn_count = session.turn_count.saturating_add(1);
-            session.total_input_chars = session
-                .total_input_chars
-                .saturating_add(outcome.input_chars);
-            session.total_output_chars = session
-                .total_output_chars
-                .saturating_add(outcome.output_chars);
+            if !conversation_switched {
+                session.turn_count = session.turn_count.saturating_add(1);
+                session.total_input_chars = session
+                    .total_input_chars
+                    .saturating_add(outcome.input_chars);
+                session.total_output_chars = session
+                    .total_output_chars
+                    .saturating_add(outcome.output_chars);
+            }
 
             // On non-SUCCESS turns, NEVER overwrite `conversation_id`, roll `conv_base_*`,
             // flip `is_first_turn = false`, or poison `last_system_prompt_hash` / guide flags.
@@ -1798,9 +2057,14 @@ impl SessionManager {
                 }
 
                 if let Some(cid) = clean_conv_id {
+                    if session.conversation_id.as_deref() != Some(cid.as_str()) {
+                        session.last_compacted_size_bytes = None;
+                        session.last_compacted_unix = None;
+                    }
                     session.conversation_id = Some(cid);
                 }
-            } else if let Some(d) = outcome.duration_seconds
+            } else if !conversation_switched
+                && let Some(d) = outcome.duration_seconds
                 && d.is_finite()
                 && d >= 0.0
             {
@@ -1813,6 +2077,14 @@ impl SessionManager {
             session.is_bg_compacting = false;
 
             let pid_info = if outcome.detached {
+                if !session.detached_generations.contains(&generation) {
+                    session.detached_generations.push(generation);
+                    if session.detached_generations.len() > MAX_DETACHED_PIDS_PER_SESSION {
+                        let excess =
+                            session.detached_generations.len() - MAX_DETACHED_PIDS_PER_SESSION;
+                        session.detached_generations.drain(..excess);
+                    }
+                }
                 if let Some(pid) = session.active_pid.take() {
                     session
                         .detached_pids
@@ -1960,6 +2232,8 @@ impl SessionManager {
             session.last_auto_compact_attempt_turn = None;
             session.last_compact_hint_turn = 0;
             session.last_compact_hint_tokens = 0;
+            session.last_compacted_size_bytes = None;
+            session.last_compacted_unix = None;
             session.clone()
         };
         self.schedule_save();
@@ -2070,6 +2344,21 @@ impl SessionManager {
             .map(|p| ExecSlotGuard { permit: Some(p) })
     }
 
+    /// Non-blocking attempt to acquire ALL global `agy` execution slots exclusively (used by
+    /// `/cleanup` and idle DB compaction so no concurrent TG/QQ turn can open SQLite DBs or
+    /// exceed the memory budget while compaction runs).
+    #[must_use]
+    pub fn try_acquire_all_exec_slots(&self) -> Option<ExecSlotGuard> {
+        let Some(ref sem) = self.exec_semaphore else {
+            return Some(ExecSlotGuard { permit: None });
+        };
+        let count = u32::try_from(self.max_concurrent_agy.max(1)).unwrap_or(1);
+        Arc::clone(sem)
+            .try_acquire_many_owned(count)
+            .ok()
+            .map(|p| ExecSlotGuard { permit: Some(p) })
+    }
+
     /// Acquires one global `agy` execution slot (bounded by `max_concurrent_agy`; unlimited when `0`).
     /// Returns `None` if `cancel` is triggered before a slot becomes available.
     pub async fn acquire_exec_slot(
@@ -2162,6 +2451,7 @@ impl SessionManager {
                         all.push(pid);
                     }
                 }
+                session.detached_generations.clear();
             }
             all
         };
@@ -2209,42 +2499,7 @@ impl SessionManager {
         true
     }
 
-    /// Interrupt whatever is running in this chat (foreground and any live detached `agy` tasks)
-    /// and retire its generation.
-    ///
-    /// SIGINT first and SIGKILL only if the tree is still alive after a grace window: agy needs
-    /// that window to flush `transcript.jsonl`, which is exactly what `/history` and `-c` resume
-    /// read back.
-    pub async fn cancel_task(&self, chat_id: i64) -> (Option<u32>, bool) {
-        self.cancel_pending_bg_compact(chat_id);
-        let (was_flag_running, fg_pid, detached_pids) = {
-            let mut map = self.sessions.write().await;
-            let Some(session) = map.get_mut(&chat_id) else {
-                return (None, false);
-            };
-            let was_flag_running = session.is_running;
-            let was_user_turn = session.is_running && !session.is_bg_compacting;
-            let fg_pid = session.active_pid.take();
-            let detached_pids: Vec<u32> = session
-                .detached_pids
-                .drain(..)
-                .map(|(_, pid)| pid)
-                .collect();
-            // Bumping the generation makes the killed task's own cleanup a no-op, so it cannot
-            // race the turn that replaces it.
-            session.generation += 1;
-            session.is_running = false;
-            session.is_bg_compacting = false;
-            if was_user_turn {
-                session.pending_cancel_notice = true;
-            }
-            (was_flag_running, fg_pid, detached_pids)
-        };
-
-        if was_flag_running {
-            self.notify_turn_released(chat_id);
-        }
-
+    fn signal_cancelled_pids(fg_pid: Option<u32>, detached_pids: Vec<u32>) -> (Option<u32>, bool) {
         let grace = Duration::from_secs(5);
         let mut any_live = false;
         let mut reported_pid = fg_pid;
@@ -2267,6 +2522,89 @@ impl SessionManager {
             }
         }
 
+        (reported_pid, any_live)
+    }
+
+    /// Interrupts ONLY the foreground running turn for `chat_id` (used by `interrupt_on_new_message`)
+    /// while leaving unrelated detached background tasks (`detached_pids` / `detached_generations`)
+    /// alive and tracked.
+    pub async fn cancel_foreground_turn(&self, chat_id: i64) -> (Option<u32>, bool) {
+        self.cancel_pending_bg_compact(chat_id);
+        let (was_flag_running, fg_pid) = {
+            let mut map = self.sessions.write().await;
+            let Some(session) = map.get_mut(&chat_id) else {
+                return (None, false);
+            };
+            let was_flag_running = session.is_running;
+            let was_user_turn = session.is_running && !session.is_bg_compacting;
+            let fg_pid = session.active_pid.take();
+            session.generation += 1;
+            session.is_running = false;
+            session.is_bg_compacting = false;
+            if was_user_turn {
+                session.pending_cancel_notice = true;
+            }
+            (was_flag_running, fg_pid)
+        };
+
+        if was_flag_running {
+            self.notify_turn_released(chat_id);
+        }
+
+        let (reported_pid, any_live) = Self::signal_cancelled_pids(fg_pid, Vec::new());
+        crate::executor::evict_chat_worker(chat_id).await;
+
+        let was_running = was_flag_running || any_live;
+        info!(
+            chat_id,
+            fg_pid = ?fg_pid,
+            reported_pid = ?reported_pid,
+            was_flag_running,
+            any_live,
+            was_running,
+            "cancel_foreground_turn processed"
+        );
+        (reported_pid, was_running)
+    }
+
+    /// Interrupt whatever is running in this chat (foreground and any live detached `agy` tasks)
+    /// and retire its generation.
+    ///
+    /// SIGINT first and SIGKILL only if the tree is still alive after a grace window: agy needs
+    /// that window to flush `transcript.jsonl`, which is exactly what `/history` and `-c` resume
+    /// read back.
+    pub async fn cancel_task(&self, chat_id: i64) -> (Option<u32>, bool) {
+        self.cancel_pending_bg_compact(chat_id);
+        let (was_flag_running, fg_pid, detached_pids) = {
+            let mut map = self.sessions.write().await;
+            let Some(session) = map.get_mut(&chat_id) else {
+                return (None, false);
+            };
+            let was_flag_running = session.is_running;
+            let was_user_turn = session.is_running && !session.is_bg_compacting;
+            let fg_pid = session.active_pid.take();
+            let detached_pids: Vec<u32> = session
+                .detached_pids
+                .drain(..)
+                .map(|(_, pid)| pid)
+                .collect();
+            session.detached_generations.clear();
+            // Bumping the generation makes the killed task's own cleanup a no-op, so it cannot
+            // race the turn that replaces it.
+            session.generation += 1;
+            session.is_running = false;
+            session.is_bg_compacting = false;
+            if was_user_turn {
+                session.pending_cancel_notice = true;
+            }
+            (was_flag_running, fg_pid, detached_pids)
+        };
+
+        if was_flag_running {
+            self.notify_turn_released(chat_id);
+        }
+
+        let (reported_pid, any_live) = Self::signal_cancelled_pids(fg_pid, detached_pids);
         crate::executor::evict_chat_worker(chat_id).await;
 
         let was_running = was_flag_running || any_live;
@@ -3918,6 +4256,226 @@ mod tests {
         assert!(mgr.try_acquire_exec_slot().is_some(), "slot freed on drop");
 
         mgr.release_turn(801, g_a).await;
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn atomic_cancel_and_reset_or_resume_and_detached_preservation() {
+        let dir = std::env::temp_dir().join(format!(
+            "agygram_atomic_cancel_test_{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let mgr = SessionManager::with_storage_path(
+            dir.to_string_lossy().into_owned(),
+            String::new(),
+            "accept-edits".into(),
+            dir.join("sessions.json"),
+        );
+
+        // Turn 1 detaches -> Turn 2 starts -> cancel_foreground_turn keeps Turn 1 detached alive.
+        let g1 = mgr.begin_turn(901).await.unwrap();
+        let epoch1 = mgr.conversation_epoch(901).await;
+        mgr.finish_turn(
+            901,
+            g1,
+            TurnOutcome {
+                conversation_id: Some("conv-detached".into()),
+                status: "SUCCESS",
+                input_chars: 10,
+                output_chars: 20,
+                usage: None,
+                usage_is_cumulative: false,
+                context_tokens: None,
+                num_turns: Some(1),
+                saw_checkpoint: false,
+                system_prompt_sent: false,
+                injected_system_prompt_hash: None,
+                injected_voice_guide: false,
+                injected_widget_guide: false,
+                duration_seconds: Some(1.5),
+                detached: true,
+            },
+        )
+        .await
+        .unwrap();
+        assert!(mgr.is_detached_turn_active(901, g1, epoch1).await);
+
+        let g2 = mgr.begin_turn(901).await.unwrap();
+        assert_ne!(g1, g2);
+        assert!(
+            mgr.is_detached_turn_active(901, g1, epoch1).await,
+            "Turn 2 must not invalidate Turn 1 detached follow-up"
+        );
+
+        let (_, was_running) = mgr.cancel_foreground_turn(901).await;
+        assert!(was_running);
+        assert!(
+            mgr.is_detached_turn_active(901, g1, epoch1).await,
+            "cancel_foreground_turn must preserve detached turn"
+        );
+        assert!(mgr.take_pending_cancel_notice(901).await);
+
+        // Atomic cancel_and_reset_conversation bumps epoch & clears detached turns.
+        let _g3 = mgr.begin_turn(901).await.unwrap();
+        let (_, was_running_reset) = mgr.cancel_and_reset_conversation(901).await;
+        assert!(was_running_reset);
+        assert!(!mgr.is_detached_turn_active(901, g1, epoch1).await);
+        let sess_after_reset = mgr.get_or_create(901).await;
+        assert_eq!(sess_after_reset.conversation_id, None);
+        assert!(sess_after_reset.is_first_turn);
+        assert!(!sess_after_reset.is_running);
+        assert!(!sess_after_reset.pending_cancel_notice);
+
+        // Atomic cancel_and_resume_conversation binds new conversation ID in one step.
+        let _g4 = mgr.begin_turn(901).await.unwrap();
+        let (_, was_running_resume) = mgr
+            .cancel_and_resume_conversation(901, Some("conv-resumed".into()))
+            .await;
+        assert!(was_running_resume);
+        let sess_after_resume = mgr.get_or_create(901).await;
+        assert_eq!(
+            sess_after_resume.conversation_id.as_deref(),
+            Some("conv-resumed")
+        );
+        assert!(!sess_after_resume.is_first_turn);
+        assert!(!sess_after_resume.is_running);
+
+        // Compaction metadata roundtrip.
+        mgr.record_db_compaction("conv-resumed", 12_345_678, 1_750_000_000)
+            .await;
+        let tracked = mgr.get_tracked_conversations_with_compaction().await;
+        assert!(tracked.iter().any(|(cid, conv, sz, ts)| {
+            *cid == 901
+                && conv == "conv-resumed"
+                && *sz == Some(12_345_678)
+                && *ts == Some(1_750_000_000)
+        }));
+
+        // Exclusive all-slots guard blocks concurrent try_acquire_exec_slot.
+        let all_guard = mgr.try_acquire_all_exec_slots().expect("all slots free");
+        assert!(mgr.try_acquire_exec_slot().is_none());
+        drop(all_guard);
+        assert!(mgr.try_acquire_exec_slot().is_some());
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn finish_turn_skips_counter_updates_when_conversation_switched() {
+        let dir = std::env::temp_dir().join(format!(
+            "agygram_switched_counters_test_{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let mgr = SessionManager::with_storage_path(
+            dir.to_string_lossy().into_owned(),
+            String::new(),
+            "accept-edits".into(),
+            dir.join("sessions.json"),
+        );
+
+        let g1 = mgr.begin_turn(902).await.unwrap();
+        mgr.reset_conversation(902).await;
+        let snap = mgr
+            .finish_turn(
+                902,
+                g1,
+                TurnOutcome {
+                    conversation_id: Some("stale-conv".into()),
+                    status: "SUCCESS",
+                    input_chars: 500,
+                    output_chars: 1000,
+                    usage: None,
+                    usage_is_cumulative: false,
+                    context_tokens: Some(4096),
+                    num_turns: Some(1),
+                    saw_checkpoint: false,
+                    system_prompt_sent: true,
+                    injected_system_prompt_hash: Some(99),
+                    injected_voice_guide: false,
+                    injected_widget_guide: false,
+                    duration_seconds: Some(12.5),
+                    detached: false,
+                },
+            )
+            .await
+            .unwrap();
+        assert_eq!(snap.turn_count, 0);
+        assert_eq!(snap.total_input_chars, 0);
+        assert_eq!(snap.total_output_chars, 0);
+        assert_eq!(snap.total_duration_seconds, 0.0);
+        assert_eq!(snap.conversation_id, None);
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn corrupt_sessions_json_is_backed_up_and_qq_stale_defaults_pruned() {
+        let dir = std::env::temp_dir().join(format!(
+            "agygram_corrupt_and_qq_prune_test_{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+
+        let corrupt_path = dir.join("sessions.json");
+        std::fs::write(&corrupt_path, b"{not valid json!!!").unwrap();
+        let _mgr = SessionManager::load_from_storage(
+            corrupt_path.clone(),
+            "/tmp".into(),
+            String::new(),
+            "accept-edits".into(),
+            "high".into(),
+            &[],
+            &[],
+        );
+        assert!(
+            !corrupt_path.exists(),
+            "corrupt sessions.json should be renamed out of the way"
+        );
+        let has_backup = std::fs::read_dir(&dir)
+            .unwrap()
+            .filter_map(Result::ok)
+            .any(|e| {
+                e.file_name()
+                    .to_str()
+                    .is_some_and(|n| n.starts_with("sessions.json.corrupt."))
+            });
+        assert!(has_backup, "expected timestamped .corrupt backup file");
+
+        // Stale QQ session using QQ-specific default model/effort should be pruned.
+        let qq_path = dir.join("qq_sessions.json");
+        let qq_id = qq_openid_to_chat_id("STALE_QQ_USER");
+        let mut map = FxHashMap::default();
+        let mut stale_qq = ChatSession::new(
+            "/tmp".into(),
+            "qq-fast-model".into(),
+            "accept-edits".into(),
+            "low".into(),
+        );
+        stale_qq.last_active_unix_secs = 1;
+        map.insert(qq_id, stale_qq);
+        write_sessions_sync(&qq_path, &map).unwrap();
+
+        let mgr_qq = SessionManager::load_from_storage_with_qq_defaults(
+            qq_path,
+            "/tmp".into(),
+            "tg-heavy-model".into(),
+            "accept-edits".into(),
+            "high".into(),
+            "qq-fast-model".into(),
+            "low".into(),
+            &[],
+            &[],
+        );
+        assert!(
+            mgr_qq.sessions.try_read().unwrap().is_empty(),
+            "stale QQ session matching QQ defaults must be pruned"
+        );
+
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

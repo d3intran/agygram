@@ -46,6 +46,8 @@ impl OwnedQqTarget {
 }
 
 type ChatCancelMap = FxHashMap<i64, Vec<(u64, CancellationToken)>>;
+type ActiveSpeakerMap = FxHashMap<i64, (u64, String)>;
+type ContentFilterHintMap = FxHashMap<i64, String>;
 
 /// RAII guard that removes a registered per-chat turn cancellation token when the turn exits.
 pub(crate) struct QqTurnCancelGuard {
@@ -69,12 +71,37 @@ impl Drop for QqTurnCancelGuard {
     }
 }
 
+/// RAII guard that clears the active foreground turn speaker when the turn exits.
+pub(crate) struct QqActiveSpeakerGuard {
+    active_speakers: Arc<StdMutex<ActiveSpeakerMap>>,
+    chat_id: i64,
+    generation: u64,
+}
+
+impl Drop for QqActiveSpeakerGuard {
+    fn drop(&mut self) {
+        let mut map = match self.active_speakers.lock() {
+            Ok(g) => g,
+            Err(poisoned) => poisoned.into_inner(),
+        };
+        if map
+            .get(&self.chat_id)
+            .is_some_and(|(gen_id, _)| *gen_id == self.generation)
+        {
+            map.remove(&self.chat_id);
+        }
+    }
+}
+
 /// Shared QQ Bot runtime managing cooperative shutdown, per-chat cancellation (`/cancel`, `/new`),
-/// and tracked detached follow-up tasks.
+/// active foreground speaker tracking (for shared-group self-`/cancel`), one-shot content-filter
+/// hints, and tracked detached follow-up tasks.
 #[derive(Clone)]
 pub(crate) struct QqRuntime {
     root_cancel: CancellationToken,
     chat_cancels: Arc<StdMutex<ChatCancelMap>>,
+    active_speakers: Arc<StdMutex<ActiveSpeakerMap>>,
+    content_filter_hints: Arc<StdMutex<ContentFilterHintMap>>,
     next_token_id: Arc<AtomicU64>,
     detached_tasks: Arc<tokio::sync::Mutex<JoinSet<()>>>,
 }
@@ -85,6 +112,8 @@ impl QqRuntime {
         Self {
             root_cancel,
             chat_cancels: Arc::new(StdMutex::new(FxHashMap::default())),
+            active_speakers: Arc::new(StdMutex::new(FxHashMap::default())),
+            content_filter_hints: Arc::new(StdMutex::new(FxHashMap::default())),
             next_token_id: Arc::new(AtomicU64::new(1)),
             detached_tasks: Arc::new(tokio::sync::Mutex::new(JoinSet::new())),
         }
@@ -94,6 +123,77 @@ impl QqRuntime {
     #[must_use]
     pub(crate) fn root_cancel(&self) -> CancellationToken {
         self.root_cancel.clone()
+    }
+
+    /// Registers the active foreground turn's speaker so non-admin shared-group members can
+    /// `/cancel` their own stuck turn.
+    #[must_use]
+    pub(crate) fn set_active_speaker(
+        &self,
+        chat_id: i64,
+        generation: u64,
+        sender_openid: &str,
+    ) -> QqActiveSpeakerGuard {
+        let normalized = sender_openid.trim().to_string();
+        {
+            let mut map = match self.active_speakers.lock() {
+                Ok(g) => g,
+                Err(poisoned) => poisoned.into_inner(),
+            };
+            map.insert(chat_id, (generation, normalized));
+        }
+        QqActiveSpeakerGuard {
+            active_speakers: self.active_speakers.clone(),
+            chat_id,
+            generation,
+        }
+    }
+
+    /// Returns `true` if `sender_openid` owns the currently active foreground turn in `chat_id`.
+    #[must_use]
+    pub(crate) fn is_active_speaker(&self, chat_id: i64, sender_openid: &str) -> bool {
+        let needle = sender_openid.trim();
+        if needle.is_empty() {
+            return false;
+        }
+        let map = match self.active_speakers.lock() {
+            Ok(g) => g,
+            Err(poisoned) => poisoned.into_inner(),
+        };
+        map.get(&chat_id)
+            .is_some_and(|(_, active)| active.eq_ignore_ascii_case(needle))
+    }
+
+    /// Stores a one-shot system hint injected into the next turn after a QQ content-filter
+    /// fallback (`40034006`) so `agy` knows the user did not see the blocked reply.
+    pub(crate) fn set_content_filter_hint(&self, chat_id: i64, hint: String) {
+        let mut map = match self.content_filter_hints.lock() {
+            Ok(g) => g,
+            Err(poisoned) => poisoned.into_inner(),
+        };
+        if map.len() > 256 && !map.contains_key(&chat_id) {
+            map.clear();
+        }
+        map.insert(chat_id, hint);
+    }
+
+    /// Takes and clears any pending one-shot content-filter hint for `chat_id`.
+    #[must_use]
+    pub(crate) fn take_content_filter_hint(&self, chat_id: i64) -> Option<String> {
+        let mut map = match self.content_filter_hints.lock() {
+            Ok(g) => g,
+            Err(poisoned) => poisoned.into_inner(),
+        };
+        map.remove(&chat_id)
+    }
+
+    /// Clears any pending content-filter hint when the conversation is reset or switched.
+    pub(crate) fn clear_content_filter_hint(&self, chat_id: i64) {
+        let mut map = match self.content_filter_hints.lock() {
+            Ok(g) => g,
+            Err(poisoned) => poisoned.into_inner(),
+        };
+        map.remove(&chat_id);
     }
 
     /// Registers a per-chat child cancellation token for an active or queued turn.
@@ -306,5 +406,30 @@ mod tests {
         assert!(t2.is_cancelled());
         runtime.drain_detached(Duration::from_secs(2)).await;
         assert!(done_rx.await.unwrap());
+    }
+
+    #[test]
+    fn qq_runtime_tracks_active_speaker_and_one_shot_content_filter_hint() {
+        let runtime = QqRuntime::new(CancellationToken::new());
+
+        assert!(!runtime.is_active_speaker(100, "USER_A"));
+        {
+            let _speaker_guard = runtime.set_active_speaker(100, 1, "USER_A");
+            assert!(runtime.is_active_speaker(100, "user_a"));
+            assert!(!runtime.is_active_speaker(100, "USER_B"));
+            assert!(!runtime.is_active_speaker(200, "USER_A"));
+        }
+        assert!(!runtime.is_active_speaker(100, "USER_A"));
+
+        runtime.set_content_filter_hint(100, "blocked hint".to_string());
+        assert_eq!(
+            runtime.take_content_filter_hint(100).as_deref(),
+            Some("blocked hint")
+        );
+        assert_eq!(runtime.take_content_filter_hint(100), None);
+
+        runtime.set_content_filter_hint(100, "stale".to_string());
+        runtime.clear_content_filter_hint(100);
+        assert_eq!(runtime.take_content_filter_hint(100), None);
     }
 }

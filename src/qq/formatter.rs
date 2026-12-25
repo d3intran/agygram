@@ -472,6 +472,20 @@ fn push_qq_fenced_block(lang: &str, body: &str, out: &mut String) {
     out.push('\n');
 }
 
+fn inlines_is_blank(inlines: &[MdInline]) -> bool {
+    inlines.iter().all(|node| match node {
+        MdInline::Text(s) | MdInline::Code(s) | MdInline::Math(s) => s.trim().is_empty(),
+        MdInline::SoftBreak | MdInline::HardBreak => true,
+        MdInline::Bold(c)
+        | MdInline::Italic(c)
+        | MdInline::Strikethrough(c)
+        | MdInline::Underline(c)
+        | MdInline::Spoiler(c) => inlines_is_blank(c),
+        MdInline::Link { url, inlines } => url.trim().is_empty() && inlines_is_blank(inlines),
+        MdInline::Image { url, alt } => url.trim().is_empty() && inlines_is_blank(alt),
+    })
+}
+
 fn render_qq_md_inlines(inlines: &[MdInline], in_bold: bool, out: &mut String) {
     for node in inlines {
         match node {
@@ -482,15 +496,12 @@ fn render_qq_md_inlines(inlines: &[MdInline], in_bold: bool, out: &mut String) {
             MdInline::Bold(children) => {
                 if in_bold {
                     render_qq_md_inlines(children, true, out);
+                } else if inlines_is_blank(children) {
+                    render_qq_md_inlines(children, false, out);
                 } else {
-                    let inner_plain = inlines_to_plain_text(children);
-                    if inner_plain.trim().is_empty() {
-                        render_qq_md_inlines(children, false, out);
-                    } else {
-                        out.push_str("**");
-                        render_qq_md_inlines(children, true, out);
-                        out.push_str("**");
-                    }
+                    out.push_str("**");
+                    render_qq_md_inlines(children, true, out);
+                    out.push_str("**");
                 }
             }
             MdInline::Italic(children) => {
@@ -677,8 +688,8 @@ fn render_qq_card_table(table: &MdTable, out: &mut String) {
         let _ = writeln!(out, "> 📋 **{} / {}**", h0.trim(), h1.trim());
 
         for row in &table.rows {
-            let k_empty = inlines_to_plain_text(&row[0]).trim().is_empty();
-            let v_empty = inlines_to_plain_text(&row[1]).trim().is_empty();
+            let k_empty = inlines_is_blank(&row[0]);
+            let v_empty = inlines_is_blank(&row[1]);
             if k_empty && v_empty {
                 continue;
             }
@@ -711,10 +722,16 @@ fn render_qq_card_table(table: &MdTable, out: &mut String) {
 
     let h0 = inlines_to_plain_text(&table.headers[0]);
     let _ = writeln!(out, "> 📊 **{}**", h0.trim());
+    let col_headers: Vec<String> = table
+        .headers
+        .iter()
+        .skip(1)
+        .map(|h| inlines_to_plain_text(h).trim().to_string())
+        .collect();
 
     for (r_idx, row) in table.rows.iter().enumerate() {
         out.push_str("> • ");
-        if inlines_to_plain_text(&row[0]).trim().is_empty() {
+        if inlines_is_blank(&row[0]) {
             let _ = writeln!(out, "**Row {}**", r_idx + 1);
         } else {
             push_qq_bold_cell_inlines(&row[0], out);
@@ -722,11 +739,10 @@ fn render_qq_card_table(table: &MdTable, out: &mut String) {
         }
 
         for (c_idx, cell) in row.iter().enumerate().skip(1) {
-            if inlines_to_plain_text(cell).trim().is_empty() {
+            if inlines_is_blank(cell) {
                 continue;
             }
-            let raw_hdr = inlines_to_plain_text(&table.headers[c_idx]);
-            let hdr = raw_hdr.trim();
+            let hdr = col_headers.get(c_idx - 1).map_or("", String::as_str);
             if hdr.is_empty() {
                 let _ = write!(out, ">   ▫️ **Col {}**: ", c_idx + 1);
             } else {
@@ -983,6 +999,17 @@ fn render_qq_plain_card_table(table: &MdTable, out: &mut String) {
     render_qq_plain_inlines(&table.headers[0], &mut header_buf);
     let _ = writeln!(out, "│ 📊 {}", header_buf.trim());
 
+    let col_headers: Vec<String> = table
+        .headers
+        .iter()
+        .skip(1)
+        .map(|h| {
+            header_buf.clear();
+            render_qq_plain_inlines(h, &mut header_buf);
+            header_buf.trim().to_string()
+        })
+        .collect();
+
     for (r_idx, row) in table.rows.iter().enumerate() {
         cell_buf.clear();
         render_qq_plain_inlines(&row[0], &mut cell_buf);
@@ -1002,9 +1029,7 @@ fn render_qq_plain_card_table(table: &MdTable, out: &mut String) {
             if cell_trimmed.is_empty() {
                 continue;
             }
-            header_buf.clear();
-            render_qq_plain_inlines(&table.headers[c_idx], &mut header_buf);
-            let hdr = header_buf.trim();
+            let hdr = col_headers.get(c_idx - 1).map_or("", String::as_str);
             if hdr.is_empty() {
                 let _ = write!(out, "│   ▫️ Col {}: ", c_idx + 1);
             } else {

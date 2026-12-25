@@ -45,6 +45,9 @@ const MAX_HEARTBEAT_INTERVAL_MS: u64 = 120_000;
 const MAX_CONCURRENT_DISPATCHES: usize = 64;
 const SHUTDOWN_DRAIN_TIMEOUT: Duration = Duration::from_secs(5);
 const MAX_DEDUP_ENTRIES: usize = 2048;
+/// Maximum consecutive failed `Op 6 Resume` attempts (without reaching `RESUMED`) before clearing
+/// stale `resume_state` and falling back to a fresh `Op 2 Identify`.
+const MAX_CONSECUTIVE_RESUME_FAILURES: u32 = 3;
 
 static JITTER_SEQ: AtomicU64 = AtomicU64::new(1);
 
@@ -451,6 +454,7 @@ pub(crate) async fn run_gateway(
     let mut retry_delay = INITIAL_RETRY_DELAY;
     let mut prev_connect_failed = false;
     let mut consecutive_non_resumable_op9: u32 = 0;
+    let mut consecutive_resume_failures: u32 = 0;
     let mut resume_state: Option<ResumeState> = None;
     let mut dedup = EventDeduplicator::new(MAX_DEDUP_ENTRIES);
     let mut join_set: JoinSet<()> = JoinSet::new();
@@ -466,6 +470,17 @@ pub(crate) async fn run_gateway(
     };
 
     info!("Starting QQ Bot WebSocket Gateway supervisor...");
+    if config
+        .proxy_url
+        .as_deref()
+        .map(str::trim)
+        .is_some_and(|s| !s.is_empty())
+    {
+        warn!(
+            "proxy_url is configured for QQ HTTP API calls, but QQ WebSocket Gateway connects directly without proxy tunneling"
+        );
+    }
+    super::context::preload_caches_async().await;
 
     loop {
         if cancel.is_cancelled() {
@@ -491,6 +506,14 @@ pub(crate) async fn run_gateway(
         if exit.reason == DisconnectReason::Cancelled || cancel.is_cancelled() {
             info!("QQ Gateway shutdown requested via cancellation token");
             break;
+        }
+
+        if apply_resume_failure_cap(&mut resume_state, &mut consecutive_resume_failures, &exit) {
+            warn!(
+                reason = ?exit.reason,
+                max_failures = MAX_CONSECUTIVE_RESUME_FAILURES,
+                "QQ Gateway Resume failed consecutively without reaching RESUMED; clearing stale session for fresh Op 2 Identify"
+            );
         }
 
         let (min_wait, next_delay) = compute_reconnect_delay(
@@ -551,7 +574,7 @@ pub(crate) async fn run_gateway(
         drain_dispatch_tasks(&mut join_set, SHUTDOWN_DRAIN_TIMEOUT),
         runtime.drain_detached(SHUTDOWN_DRAIN_TIMEOUT),
     );
-    super::context::flush_context_cache_now();
+    super::context::flush_context_cache_now().await;
     Ok(())
 }
 
@@ -812,8 +835,13 @@ async fn run_connection_session(
 
                                 match frame.payload {
                                     IncomingWsPayload::Ready(ready) => {
-                                        if ready.session_id.is_some() {
-                                            session_id = ready.session_id;
+                                        if let Some(sid) = ready
+                                            .session_id
+                                            .as_deref()
+                                            .map(str::trim)
+                                            .filter(|s| !s.is_empty())
+                                        {
+                                            session_id = Some(sid.to_string());
                                         }
                                         ready_at = Some(Instant::now());
                                         session_established = true;
@@ -1025,13 +1053,42 @@ fn resolve_post_session_resume_state(
         | DisconnectReason::Eof => true,
     };
     if keep && (session_established || attempted_resume) {
-        session_id.map(|sid| ResumeState {
-            session_id: sid,
-            last_seq: last_s.unwrap_or(0),
-        })
+        session_id
+            .map(|sid| sid.trim().to_string())
+            .filter(|sid| !sid.is_empty())
+            .map(|sid| ResumeState {
+                session_id: sid,
+                last_seq: last_s.unwrap_or(0),
+            })
     } else {
         None
     }
+}
+
+/// Caps consecutive failed `Op 6 Resume` attempts that never reached `RESUMED` so an expired
+/// server session never loops indefinitely without falling back to `Op 2 Identify`.
+/// Returns `true` if stale `resume_state` was cleared.
+fn apply_resume_failure_cap(
+    resume_state: &mut Option<ResumeState>,
+    consecutive_resume_failures: &mut u32,
+    exit: &SessionExit,
+) -> bool {
+    if exit.ready_duration.is_some() {
+        *consecutive_resume_failures = 0;
+        return false;
+    }
+    if exit.attempted_resume {
+        *consecutive_resume_failures = consecutive_resume_failures.saturating_add(1);
+        if *consecutive_resume_failures >= MAX_CONSECUTIVE_RESUME_FAILURES && resume_state.is_some()
+        {
+            *resume_state = None;
+            *consecutive_resume_failures = 0;
+            return true;
+        }
+    } else if resume_state.is_none() {
+        *consecutive_resume_failures = 0;
+    }
+    false
 }
 
 #[inline]
@@ -1743,5 +1800,76 @@ mod tests {
             resolve_post_session_resume_state(&DisconnectReason::Eof, false, false, None, None,),
             None
         );
+
+        // Empty or whitespace-only session_id is rejected even on established session.
+        assert_eq!(
+            resolve_post_session_resume_state(
+                &DisconnectReason::Eof,
+                true,
+                false,
+                Some("   ".to_string()),
+                Some(12),
+            ),
+            None
+        );
+    }
+
+    #[test]
+    fn apply_resume_failure_cap_clears_stale_session_after_three_failures() {
+        let mut state = Some(ResumeState {
+            session_id: "stale_sess".into(),
+            last_seq: 42,
+        });
+        let mut failures = 0u32;
+        let failed_resume = SessionExit {
+            reason: DisconnectReason::Eof,
+            ready_duration: None,
+            ws_connected: true,
+            attempted_resume: true,
+        };
+
+        assert!(!apply_resume_failure_cap(
+            &mut state,
+            &mut failures,
+            &failed_resume
+        ));
+        assert_eq!(failures, 1);
+        assert!(state.is_some());
+
+        assert!(!apply_resume_failure_cap(
+            &mut state,
+            &mut failures,
+            &failed_resume
+        ));
+        assert_eq!(failures, 2);
+        assert!(state.is_some());
+
+        assert!(apply_resume_failure_cap(
+            &mut state,
+            &mut failures,
+            &failed_resume
+        ));
+        assert_eq!(failures, 0);
+        assert!(state.is_none());
+
+        // Reaching RESUMED resets the consecutive failure counter.
+        let mut state2 = Some(ResumeState {
+            session_id: "good_sess".into(),
+            last_seq: 99,
+        });
+        let mut failures2 = 2u32;
+        let resumed_ok = SessionExit {
+            reason: DisconnectReason::ReconnectRequested,
+            ready_duration: Some(Duration::from_secs(60)),
+            ws_connected: true,
+            attempted_resume: true,
+        };
+        assert!(!apply_resume_failure_cap(
+            &mut state2,
+            &mut failures2,
+            &resumed_ok
+        ));
+        assert_eq!(failures2, 0);
+        assert!(state2.is_some());
     }
 }

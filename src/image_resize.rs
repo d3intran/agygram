@@ -35,7 +35,33 @@ static TMP_SEQ: AtomicU64 = AtomicU64::new(0);
 enum ProbeOutcome {
     Dimensions(u32, u32),
     SkipAnimatedWebp,
+    SkipAnimatedPng,
     UnsupportedOrInvalid,
+}
+
+/// RAII cleanup guard for temporary resize output files so cancellation or panics never leak
+/// orphaned `.resize-*` files in `scratch/`.
+struct TempFileGuard {
+    path: PathBuf,
+    armed: bool,
+}
+
+impl TempFileGuard {
+    fn new(path: PathBuf) -> Self {
+        Self { path, armed: true }
+    }
+
+    fn disarm(&mut self) {
+        self.armed = false;
+    }
+}
+
+impl Drop for TempFileGuard {
+    fn drop(&mut self) {
+        if self.armed {
+            let _ = std::fs::remove_file(&self.path);
+        }
+    }
 }
 
 fn cached_ffmpeg_path() -> Option<&'static Path> {
@@ -397,6 +423,40 @@ fn effective_target_max_edge(w: u32, h: u32, max_edge: u32) -> u32 {
     }
 }
 
+async fn probe_png_outcome_stream(
+    file: &mut tokio::fs::File,
+    head: &[u8],
+    dims: (u32, u32),
+) -> std::io::Result<ProbeOutcome> {
+    let ihdr_len = u32::from_be_bytes([head[8], head[9], head[10], head[11]]);
+    if ihdr_len < 13 {
+        return Ok(ProbeOutcome::UnsupportedOrInvalid);
+    }
+    // PNG signature (8) + IHDR len (4) + "IHDR" (4) + payload (ihdr_len) + CRC (4).
+    let first_chunk_offset = 20u64.saturating_add(u64::from(ihdr_len));
+    file.seek(SeekFrom::Start(first_chunk_offset)).await?;
+
+    let mut chunk_hdr = [0u8; 8];
+    for _ in 0..MAX_PNG_CHUNKS {
+        match file.read_exact(&mut chunk_hdr).await {
+            Ok(_) => {}
+            Err(err) if err.kind() == std::io::ErrorKind::UnexpectedEof => break,
+            Err(err) => return Err(err),
+        }
+        let chunk_len =
+            u32::from_be_bytes([chunk_hdr[0], chunk_hdr[1], chunk_hdr[2], chunk_hdr[3]]);
+        match &chunk_hdr[4..8] {
+            b"acTL" => return Ok(ProbeOutcome::SkipAnimatedPng),
+            b"IDAT" | b"IEND" => break,
+            _ => {
+                let skip = i64::from(chunk_len) + 4;
+                file.seek(SeekFrom::Current(skip)).await?;
+            }
+        }
+    }
+    Ok(ProbeOutcome::Dimensions(dims.0, dims.1))
+}
+
 async fn probe_file_dimensions(path: &Path) -> std::io::Result<ProbeOutcome> {
     let mut file = tokio::fs::File::open(path).await?;
     let mut prefix = [0u8; HEADER_PREFIX_BYTES];
@@ -410,8 +470,8 @@ async fn probe_file_dimensions(path: &Path) -> std::io::Result<ProbeOutcome> {
     }
     let head = &prefix[..total];
 
-    if let Some((w, h)) = probe_png(head) {
-        return Ok(ProbeOutcome::Dimensions(w, h));
+    if let Some(dims) = probe_png(head) {
+        return probe_png_outcome_stream(&mut file, head, dims).await;
     }
     if let Some((w, h)) = probe_bmp(head) {
         return Ok(ProbeOutcome::Dimensions(w, h));
@@ -441,6 +501,10 @@ async fn process_image(
         Ok(ProbeOutcome::Dimensions(w, h)) => (w, h),
         Ok(ProbeOutcome::SkipAnimatedWebp) => {
             debug!(path = %path.display(), "skipping animated WebP image");
+            return None;
+        }
+        Ok(ProbeOutcome::SkipAnimatedPng) => {
+            debug!(path = %path.display(), "skipping animated APNG image");
             return None;
         }
         Ok(ProbeOutcome::UnsupportedOrInvalid) => {
@@ -522,6 +586,7 @@ async fn process_image(
         ".{stem}.resize-{}-{seq}.{out_ext}",
         std::process::id()
     ));
+    let mut tmp_guard = TempFileGuard::new(tmp_path.clone());
     let final_path = if should_transcode_to_jpg {
         path.with_extension("jpg")
     } else {
@@ -576,6 +641,7 @@ async fn process_image(
                 "ffmpeg spawn failed during image processing; keeping original"
             );
             let _ = tokio::fs::remove_file(&tmp_path).await;
+            tmp_guard.disarm();
             return None;
         }
     };
@@ -591,6 +657,7 @@ async fn process_image(
                 "ffmpeg wait failed during image processing; keeping original"
             );
             let _ = tokio::fs::remove_file(&tmp_path).await;
+            tmp_guard.disarm();
             return None;
         }
         Err(_) => {
@@ -606,6 +673,7 @@ async fn process_image(
                 "image processing timed out; keeping original"
             );
             let _ = tokio::fs::remove_file(&tmp_path).await;
+            tmp_guard.disarm();
             return None;
         }
     };
@@ -619,6 +687,7 @@ async fn process_image(
             "ffmpeg image processing failed; keeping original"
         );
         let _ = tokio::fs::remove_file(&tmp_path).await;
+        tmp_guard.disarm();
         return None;
     }
 
@@ -629,6 +698,7 @@ async fn process_image(
             "ffmpeg produced no output file; keeping original"
         );
         let _ = tokio::fs::remove_file(&tmp_path).await;
+        tmp_guard.disarm();
         return None;
     };
     if !new_meta.is_file() || new_meta.len() == 0 {
@@ -638,6 +708,20 @@ async fn process_image(
             "ffmpeg produced empty output; keeping original"
         );
         let _ = tokio::fs::remove_file(&tmp_path).await;
+        tmp_guard.disarm();
+        return None;
+    }
+
+    let new_bytes = new_meta.len();
+    if !needs_resize && should_transcode_to_jpg && old_bytes > 0 && new_bytes >= old_bytes {
+        debug!(
+            path = %path.display(),
+            old_bytes,
+            new_bytes,
+            "JPEG transcode did not shrink image; keeping original"
+        );
+        let _ = tokio::fs::remove_file(&tmp_path).await;
+        tmp_guard.disarm();
         return None;
     }
 
@@ -649,8 +733,10 @@ async fn process_image(
             "failed to move processed image into place; keeping original"
         );
         let _ = tokio::fs::remove_file(&tmp_path).await;
+        tmp_guard.disarm();
         return None;
     }
+    tmp_guard.disarm();
 
     if should_transcode_to_jpg
         && final_path != path
@@ -664,7 +750,6 @@ async fn process_image(
         );
     }
 
-    let new_bytes = new_meta.len();
     info!(
         path = %final_path.display(),
         orig_w = w,
@@ -864,14 +949,47 @@ mod tests {
         let pid = std::process::id();
         let opaque_path = dir.join(format!("agygram_png_opaque_{pid}.png"));
         let trns_path = dir.join(format!("agygram_png_trns_{pid}.png"));
+        let apng_path = dir.join(format!("agygram_png_apng_{pid}.png"));
         tokio::fs::write(&opaque_path, &rgb_opaque).await.unwrap();
         tokio::fs::write(&trns_path, &rgb_trns).await.unwrap();
+        tokio::fs::write(&apng_path, &apng).await.unwrap();
 
         assert!(is_opaque_png_file(&opaque_path).await.unwrap());
         assert!(!is_opaque_png_file(&trns_path).await.unwrap());
+        assert_eq!(
+            probe_file_dimensions(&opaque_path).await.unwrap(),
+            ProbeOutcome::Dimensions(100, 100)
+        );
+        assert_eq!(
+            probe_file_dimensions(&apng_path).await.unwrap(),
+            ProbeOutcome::SkipAnimatedPng
+        );
 
         let _ = tokio::fs::remove_file(&opaque_path).await;
         let _ = tokio::fs::remove_file(&trns_path).await;
+        let _ = tokio::fs::remove_file(&apng_path).await;
+    }
+
+    #[test]
+    fn temp_file_guard_removes_file_on_drop_unless_disarmed() {
+        let dir = std::env::temp_dir();
+        let pid = std::process::id();
+        let leaked = dir.join(format!("agygram_tmp_guard_drop_{pid}.tmp"));
+        let kept = dir.join(format!("agygram_tmp_guard_disarm_{pid}.tmp"));
+        std::fs::write(&leaked, b"partial").unwrap();
+        std::fs::write(&kept, b"complete").unwrap();
+
+        {
+            let _guard = TempFileGuard::new(leaked.clone());
+        }
+        assert!(!leaked.exists());
+
+        {
+            let mut guard = TempFileGuard::new(kept.clone());
+            guard.disarm();
+        }
+        assert!(kept.exists());
+        let _ = std::fs::remove_file(&kept);
     }
 
     #[test]

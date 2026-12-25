@@ -46,6 +46,14 @@ const CONVERSATION_MAINT_TIMEOUT: Duration = Duration::from_secs(120);
 /// Minimum SQLite conversation DB size (`10 MiB`, matching `agy conversations compact`) before
 /// periodic idle maintenance targets a tracked chat conversation for lossless compaction.
 pub(crate) const AUTO_COMPACT_DB_MIN_BYTES: u64 = 10 * 1024 * 1024;
+/// Minimum absolute DB growth (`10 MiB`) since last compaction to trigger re-compaction.
+pub const AUTO_COMPACT_DB_GROWTH_MIN_BYTES: u64 = 10 * 1024 * 1024;
+/// Minimum relative DB growth (`+20%`) since last compaction to trigger re-compaction.
+pub const AUTO_COMPACT_DB_GROWTH_MIN_PERCENT: u64 = 20;
+/// Minimum cooldown between successive compactions of the same DB (`24h`).
+pub const AUTO_COMPACT_DB_COOLDOWN_SECS: i64 = 24 * 3600;
+const ORPHAN_PRECOMPACT_MIN_AGE_SECS: u64 = 3600;
+const MAX_CACHED_CHAT_SYSTEM_PROMPTS: usize = 256;
 const LOGIN_STATUS_TIMEOUT: Duration = Duration::from_secs(15);
 const AGENTS_CACHE_TTL: Duration = Duration::from_secs(600);
 const SKILL_NAMES_CACHE_TTL: Duration = Duration::from_secs(120);
@@ -56,8 +64,26 @@ const DEFAULT_SENSITIVE_DENY_PATHS: &[&str] =
     &["~/.config/agygram/*", "~/.config/userbot/*", "~/.ssh/*"];
 
 pub(crate) const BARE_PASSTHROUGH_COMMANDS: &[&str] = &[
-    "/compact", "/quota", "/credits", "/usage", "/model", "/effort", "/rename", "/clear", "/help",
-    "/logout", "/exit", "/quit",
+    "/compact",
+    "/quota",
+    "/credits",
+    "/usage",
+    "/model",
+    "/effort",
+    "/rename",
+    "/clear",
+    "/help",
+    "/logout",
+    "/exit",
+    "/quit",
+    "/agents",
+    "/changelog",
+    "/config",
+    "/settings",
+    "/hooks",
+    "/permissions",
+    "/plugin",
+    "/skills",
 ];
 
 pub struct AgyExecutor;
@@ -81,6 +107,26 @@ static AGENTS_CACHE: OnceLock<StdRwLock<AgentsCacheSnapshot>> = OnceLock::new();
 static AGENTS_BG_IN_FLIGHT: AtomicBool = AtomicBool::new(false);
 static SKILL_NAMES_CACHE: OnceLock<StdRwLock<SkillNamesCacheSnapshot>> = OnceLock::new();
 static METADATA_FILE_CACHE: OnceLock<StdRwLock<Option<MetadataFileCache>>> = OnceLock::new();
+static LAST_CHAT_SYSTEM_PROMPTS: OnceLock<StdRwLock<FxHashMap<i64, String>>> = OnceLock::new();
+
+fn remember_chat_system_prompt(chat_id: i64, system_prompt: &str) {
+    let trimmed = system_prompt.trim();
+    if trimmed.is_empty() {
+        return;
+    }
+    let cache = LAST_CHAT_SYSTEM_PROMPTS.get_or_init(|| StdRwLock::new(FxHashMap::default()));
+    if let Ok(mut guard) = cache.write() {
+        if guard.len() >= MAX_CACHED_CHAT_SYSTEM_PROMPTS && !guard.contains_key(&chat_id) {
+            guard.clear();
+        }
+        guard.insert(chat_id, trimmed.to_string());
+    }
+}
+
+fn cached_chat_system_prompt(chat_id: i64) -> Option<String> {
+    let cache = LAST_CHAT_SYSTEM_PROMPTS.get()?;
+    cache.read().ok().and_then(|g| g.get(&chat_id).cloned())
+}
 
 struct AgentsBgFlagReset;
 
@@ -262,6 +308,18 @@ pub(crate) fn conversation_db_stats(conv_id: &str) -> Option<(u64, SystemTime)> 
     Some((meta.len(), modified))
 }
 
+/// Async variant of [`conversation_db_stats`] using non-blocking `tokio::fs::metadata`.
+pub async fn conversation_db_stats_async(conv_id: &str) -> Option<(u64, SystemTime)> {
+    let trimmed = conv_id.trim();
+    if trimmed.is_empty() || !crate::models::is_safe_cli_value(trimmed) {
+        return None;
+    }
+    let path = agy_conversations_dir()?.join(format!("{trimmed}.db"));
+    let meta = tokio::fs::metadata(path).await.ok()?;
+    let modified = meta.modified().ok()?;
+    Some((meta.len(), modified))
+}
+
 fn precompact_backup_exists(conv_id: &str) -> bool {
     let trimmed = conv_id.trim();
     if trimmed.is_empty() || !crate::models::is_safe_cli_value(trimmed) {
@@ -281,6 +339,116 @@ pub(crate) fn conversation_db_needs_compact(
     min_bytes: u64,
 ) -> bool {
     size_bytes >= min_bytes && last_compacted_mtime.is_none_or(|prev| modified != prev)
+}
+
+/// Returns `true` when a tracked conversation `.db` meets the `10 MiB` floor and either has never
+/// been compacted before or has satisfied the `24h` cooldown AND grown meaningfully (`>= 10 MiB`
+/// or `>= +20%`) since its last recorded compacted size.
+#[must_use]
+pub fn conversation_db_needs_compact_with_growth(
+    size_bytes: u64,
+    modified: SystemTime,
+    last_compacted_size: Option<u64>,
+    last_compacted_unix: Option<i64>,
+    now_unix: i64,
+) -> bool {
+    if size_bytes < AUTO_COMPACT_DB_MIN_BYTES {
+        return false;
+    }
+    let (Some(prev_size), Some(prev_unix)) = (last_compacted_size, last_compacted_unix) else {
+        return true;
+    };
+    let mod_unix = modified
+        .duration_since(SystemTime::UNIX_EPOCH)
+        .ok()
+        .and_then(|d| i64::try_from(d.as_secs()).ok())
+        .unwrap_or(now_unix);
+    if mod_unix <= prev_unix {
+        return false;
+    }
+    if now_unix.saturating_sub(prev_unix) < AUTO_COMPACT_DB_COOLDOWN_SECS {
+        return false;
+    }
+    let growth = size_bytes.saturating_sub(prev_size);
+    if growth == 0 {
+        return false;
+    }
+    growth >= AUTO_COMPACT_DB_GROWTH_MIN_BYTES
+        || u128::from(growth).saturating_mul(100)
+            >= u128::from(prev_size).saturating_mul(u128::from(AUTO_COMPACT_DB_GROWTH_MIN_PERCENT))
+}
+
+async fn prune_stale_precompact_backups_in_dir(
+    dir: &Path,
+    max_age_days: u64,
+    tracked_ids: &[String],
+    now: SystemTime,
+) -> usize {
+    let Ok(mut rd) = tokio::fs::read_dir(dir).await else {
+        return 0;
+    };
+    let tracked: FxHashSet<&str> = tracked_ids
+        .iter()
+        .map(String::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .collect();
+    let max_age = Duration::from_secs(max_age_days.saturating_mul(86_400));
+    let orphan_min_age = if max_age_days == 0 {
+        Duration::ZERO
+    } else {
+        Duration::from_secs(ORPHAN_PRECOMPACT_MIN_AGE_SECS).min(max_age)
+    };
+
+    let mut removed = 0usize;
+    while let Ok(Some(entry)) = rd.next_entry().await {
+        let Ok(ft) = entry.file_type().await else {
+            continue;
+        };
+        if !ft.is_file() {
+            continue;
+        }
+        let name_os = entry.file_name();
+        let Some(name) = name_os.to_str() else {
+            continue;
+        };
+        let Some(stem) = name
+            .strip_suffix(".db-wal")
+            .or_else(|| name.strip_suffix(".db-shm"))
+            .or_else(|| name.strip_suffix(".db"))
+        else {
+            continue;
+        };
+        let age = entry
+            .metadata()
+            .await
+            .ok()
+            .and_then(|m| m.modified().ok())
+            .and_then(|m| now.duration_since(m).ok())
+            .unwrap_or(Duration::ZERO);
+        let is_tracked = tracked.contains(stem);
+        let should_delete = if is_tracked {
+            max_age_days == 0 || age >= max_age
+        } else {
+            age >= orphan_min_age
+        };
+        if should_delete && tokio::fs::remove_file(entry.path()).await.is_ok() {
+            removed += 1;
+        }
+    }
+    removed
+}
+
+/// Prunes aged or orphaned `.db` backups under `~/.gemini/antigravity-cli/conversations_precompact/`.
+///
+/// Removes tracked backups older than `max_age_days` (or immediately when `max_age_days == 0`),
+/// and removes untracked orphaned backups once they are at least 1 hour old (avoiding collisions
+/// with an in-progress manual compaction). Returns the count of deleted files.
+pub async fn prune_stale_precompact_backups(max_age_days: u64, tracked_ids: &[String]) -> usize {
+    let Some(dir) = agy_precompact_dir() else {
+        return 0;
+    };
+    prune_stale_precompact_backups_in_dir(&dir, max_age_days, tracked_ids, SystemTime::now()).await
 }
 
 async fn run_conversations_compact_raw(args: &[&str], label: &str) -> Result<String> {
@@ -662,6 +830,7 @@ fn is_background_tool_name(name: &str) -> bool {
 /// Pure, testable stream-json parser and turn/detachment state machine.
 pub(crate) struct StreamParserState {
     pub first_turn_text: Option<String>,
+    pub resumed_from_turn1: Option<String>,
     pub working_text: String,
     pub detected_conv_id: Option<String>,
     pub final_status: String,
@@ -689,6 +858,7 @@ impl StreamParserState {
     pub(crate) fn new() -> Self {
         Self {
             first_turn_text: None,
+            resumed_from_turn1: None,
             working_text: String::new(),
             detected_conv_id: None,
             final_status: "SUCCESS".to_string(),
@@ -770,6 +940,7 @@ impl StreamParserState {
             && !self.is_detached_mode
             && decision == DetachDecision::Pending
         {
+            self.resumed_from_turn1 = self.first_turn_text.clone();
             let combined = self.combined_non_detached_text();
             self.pending_paragraph_break = !combined.trim().is_empty() && !combined.ends_with('\n');
             self.working_text = combined;
@@ -781,6 +952,24 @@ impl StreamParserState {
             }
             out_signals.push(TurnSignal::ToolResumed);
         }
+    }
+
+    /// Reverses a speculative [`resume_turn1_on_tool`] if `TurnSignal::ToolResumed` bounced on a
+    /// closed channel because the coordinator had already transitioned to [`DetachDecision::Detached`].
+    pub(crate) fn rollback_resumed_turn1_on_detach(&mut self) {
+        if let Some(t1) = self.resumed_from_turn1.take() {
+            let trimmed_t1 = t1.trim_end();
+            if let Some(rest) = self.working_text.strip_prefix(trimmed_t1) {
+                let remaining = rest.trim_start_matches('\n').to_string();
+                self.working_text = remaining;
+            } else if self.working_text.trim() == t1.trim() {
+                self.working_text.clear();
+            }
+            self.turn_has_unflushed_text = !self.working_text.trim().is_empty();
+        }
+        self.pending_paragraph_break = false;
+        self.first_turn_completed = true;
+        self.is_detached_mode = true;
     }
 
     /// Applies an updated detachment decision from the coordinator loop.
@@ -1082,7 +1271,8 @@ impl StreamParserState {
                     }
                     self.turn_has_unflushed_text = false;
                     self.pending_paragraph_break = false;
-                    if !self.first_turn_completed {
+                    if !self.first_turn_completed && !self.is_detached_mode {
+                        self.resumed_from_turn1 = None;
                         let captured = std::mem::take(&mut self.working_text);
                         if decision != DetachDecision::Synchronous {
                             out_events.push(StreamEvent::TurnComplete {
@@ -1410,6 +1600,7 @@ fn build_agy_command_with_prompt(params: &ExecutionParams<'_>, final_prompt: &st
         .arg(final_prompt)
         .arg("--output-format")
         .arg("stream-json")
+        .arg("--no-server")
         .arg("--dangerously-skip-permissions");
 
     if let Some(conv_id) = params
@@ -1597,13 +1788,62 @@ fn spawn_stdout_reader(
             if !out_events.is_empty() {
                 send_stream_events(&mut stream_tx_opt, out_events.drain(..)).await;
             }
+            let mut stop_reading = false;
             for sig in out_signals.drain(..) {
-                if turn_done_tx.send(sig).await.is_err() {
+                if let Err(mpsc::error::SendError(unsent)) = turn_done_tx.send(sig).await {
+                    let latest = *detach_rx.borrow_and_update();
+                    let (keep_open, flushed) = state.apply_decision(latest);
+                    if !keep_open {
+                        stream_tx_opt = None;
+                        stop_reading = true;
+                        break;
+                    }
+                    if !flushed.is_empty() {
+                        send_stream_events(&mut stream_tx_opt, flushed).await;
+                    }
+                    if latest == DetachDecision::Detached {
+                        match unsent {
+                            TurnSignal::FinalResult(done_data) => {
+                                let mut fallback_events = Vec::with_capacity(2);
+                                if state.turn_has_unflushed_text
+                                    && !state.working_text.trim().is_empty()
+                                {
+                                    let flushed_text = std::mem::take(&mut state.working_text);
+                                    state.turn_has_unflushed_text = false;
+                                    fallback_events
+                                        .push(StreamEvent::TurnComplete { text: flushed_text });
+                                } else {
+                                    state.working_text.clear();
+                                }
+                                fallback_events.push(StreamEvent::Result(Box::new(
+                                    StreamResultData {
+                                        conversation_id: done_data.conversation_id,
+                                        response: String::new(),
+                                        status: done_data.final_status,
+                                        usage: done_data.final_usage,
+                                        context_tokens: done_data.last_context_tokens,
+                                        num_turns: done_data.num_turns,
+                                        saw_checkpoint: done_data.saw_checkpoint,
+                                        duration_seconds: done_data.final_duration,
+                                        finished_reason: done_data.final_finished_reason,
+                                        structured_output: done_data.final_structured_output,
+                                    },
+                                )));
+                                send_stream_events(&mut stream_tx_opt, fallback_events).await;
+                            }
+                            TurnSignal::ToolResumed => {
+                                state.rollback_resumed_turn1_on_detach();
+                            }
+                            TurnSignal::Turn1Done(_) => {}
+                        }
+                        continue;
+                    }
+                    stop_reading = true;
                     break;
                 }
             }
 
-            if bytes_read == 0 {
+            if stop_reading || bytes_read == 0 {
                 break;
             }
         }
@@ -1733,32 +1973,83 @@ fn spawn_final_result_reaper(
     });
 }
 
+#[allow(clippy::too_many_arguments)]
 fn spawn_background_reaper(
     mut child: Child,
     child_pid: Option<u32>,
     mut stdout_task: tokio::task::JoinHandle<StdoutResult>,
     mut stderr_task: tokio::task::JoinHandle<String>,
+    tracker: ActivityTracker,
+    idle_timeout: Duration,
     wait_timeout: Duration,
     budget_guard: persistent::ExternalProcessBudgetGuard,
     detached_guard: Option<persistent::DetachedDrainerGuard>,
+    drainer_cancel: CancellationToken,
 ) {
     tokio::spawn(async move {
         let _detached_guard = detached_guard;
         let _budget_guard = budget_guard;
-        match tokio::time::timeout(wait_timeout, child.wait()).await {
-            Ok(_) => debug!(pid = ?child_pid, mode = "detached", "agy process exited cleanly"),
-            Err(_) => {
-                warn!(
-                    pid = ?child_pid,
-                    mode = "detached",
-                    timeout_secs = wait_timeout.as_secs(),
-                    "agy process exceeded reaper timeout; killing process group"
-                );
-                if let Some(pid) = child_pid {
-                    signal_process_tree(pid, libc::SIGKILL);
+        let deadline = tokio::time::Instant::now() + wait_timeout;
+        let probe_interval = Duration::from_secs(2);
+        let mut probe_ticker =
+            tokio::time::interval_at(tokio::time::Instant::now() + probe_interval, probe_interval);
+        probe_ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+        let mut watchdog = WatchdogState::new();
+
+        let kill_reason: Option<&'static str> = loop {
+            tokio::select! {
+                biased;
+                () = drainer_cancel.cancelled() => {
+                    break Some("daemon_shutdown");
                 }
-                let _ = child.kill().await;
+                _ = child.wait() => {
+                    debug!(pid = ?child_pid, mode = "detached", "agy process exited cleanly");
+                    break None;
+                }
+                () = tokio::time::sleep_until(deadline) => {
+                    break Some("reaper_timeout");
+                }
+                _ = probe_ticker.tick() => {
+                    let probe_kind = watchdog.plan_probe(&tracker, idle_timeout, Instant::now());
+                    if probe_kind == WatchdogProbeKind::None {
+                        continue;
+                    }
+                    let Some(pid) = child_pid else {
+                        if probe_kind == WatchdogProbeKind::FullIdleCheck {
+                            break Some("watchdog_frozen");
+                        }
+                        continue;
+                    };
+                    if let Ok(inspection) =
+                        tokio::task::spawn_blocking(move || inspect_process_tree(pid)).await
+                        && let Some(reason) =
+                            watchdog.evaluate_inspection(probe_kind, inspection, &tracker, pid)
+                    {
+                        warn!(
+                            pid,
+                            mode = "detached",
+                            reason = ?reason,
+                            "detached print agy watchdog triggered; killing process group"
+                        );
+                        break Some("watchdog_timeout");
+                    }
+                }
             }
+        };
+
+        if let Some(reason) = kill_reason {
+            warn!(
+                pid = ?child_pid,
+                mode = "detached",
+                reason,
+                timeout_secs = wait_timeout.as_secs(),
+                "terminating detached print agy process group"
+            );
+            if let Some(pid) = child_pid {
+                signal_process_tree(pid, libc::SIGKILL);
+            }
+            let _ = child.kill().await;
+            let _ = tokio::time::timeout(Duration::from_secs(2), child.wait()).await;
         }
         await_reader_or_abort(&mut stdout_task, Duration::from_secs(5)).await;
         await_reader_or_abort(&mut stderr_task, Duration::from_secs(2)).await;
@@ -2102,6 +2393,12 @@ async fn scan_plugin_skills_root(
 
 async fn collect_skill_sections() -> Result<Vec<(&'static str, Vec<(String, String)>)>, &'static str>
 {
+    collect_skill_sections_for_workspace(None).await
+}
+
+async fn collect_skill_sections_for_workspace(
+    workspace: Option<&Path>,
+) -> Result<Vec<(&'static str, Vec<(String, String)>)>, &'static str> {
     let Some(home) = dirs::home_dir() else {
         return Err("未找到家目录");
     };
@@ -2109,8 +2406,12 @@ async fn collect_skill_sections() -> Result<Vec<(&'static str, Vec<(String, Stri
     let mut sections: Vec<(&'static str, Vec<(String, String)>)> = Vec::new();
     let mut seen_dirs: FxHashSet<PathBuf> = FxHashSet::default();
 
-    // 1. Workspace `.agents/skills` and `.agent/skills` (walking from cwd up to git root when distinct from home).
-    if let Ok(cwd) = std::env::current_dir() {
+    let start_dir = workspace
+        .map(Path::to_path_buf)
+        .or_else(|| std::env::current_dir().ok());
+
+    // 1. Workspace `.agents/skills` and `.agent/skills` (walking up to `.git` or `.jj` root).
+    if let Some(ref cwd) = start_dir {
         let mut ws_skills = Vec::new();
         let mut cur: Option<&Path> = Some(cwd.as_path());
         while let Some(dir) = cur {
@@ -2118,10 +2419,13 @@ async fn collect_skill_sections() -> Result<Vec<(&'static str, Vec<(String, Stri
                 ws_skills.extend(scan_skill_dir(&dir.join(".agents/skills"), &mut seen_dirs).await);
                 ws_skills.extend(scan_skill_dir(&dir.join(".agent/skills"), &mut seen_dirs).await);
             }
-            if tokio::fs::try_exists(dir.join(".git"))
+            let is_vcs_root = tokio::fs::try_exists(dir.join(".git"))
                 .await
                 .unwrap_or(false)
-            {
+                || tokio::fs::try_exists(dir.join(".jj"))
+                    .await
+                    .unwrap_or(false);
+            if is_vcs_root {
                 break;
             }
             cur = dir.parent();
@@ -2145,11 +2449,18 @@ async fn collect_skill_sections() -> Result<Vec<(&'static str, Vec<(String, Stri
         }
     }
 
-    // 3. Installed plugin skills (`~/.gemini/config/plugins/*/skills/` & workspace plugins).
+    // 3. Installed plugin skills (`~/.gemini/config/plugins/*/skills/`, builtin plugins & workspace plugins).
     let mut plugin_skills =
         scan_plugin_skills_root(&home.join(".gemini/config/plugins"), &mut seen_dirs).await;
-    if let Ok(cwd) = std::env::current_dir()
-        && cwd != home
+    plugin_skills.extend(
+        scan_plugin_skills_root(
+            &home.join(".gemini/antigravity-cli/builtin/plugins"),
+            &mut seen_dirs,
+        )
+        .await,
+    );
+    if let Some(ref cwd) = start_dir
+        && cwd != &home
     {
         plugin_skills
             .extend(scan_plugin_skills_root(&cwd.join(".agents/plugins"), &mut seen_dirs).await);
@@ -2205,6 +2516,17 @@ async fn collect_rule_sections(workspace: &str) -> Result<Vec<RuleSection>, &'st
         });
     }
 
+    let config_agents_file = home.join(".gemini/config/AGENTS.md");
+    if let Ok(content) = tokio::fs::read_to_string(&config_agents_file).await
+        && !content.trim().is_empty()
+    {
+        sections.push(RuleSection {
+            icon: "🌐",
+            title: "Global Rules (~/.gemini/config/AGENTS.md)".to_string(),
+            body: content,
+        });
+    }
+
     if let Ok(content) = tokio::fs::read_to_string(home.join("AGENTS.md")).await
         && !content.trim().is_empty()
     {
@@ -2238,6 +2560,7 @@ async fn collect_rule_sections(workspace: &str) -> Result<Vec<RuleSection>, &'st
 
     let ws_agents_file = ws_dir.join("AGENTS.md");
     if ws_agents_file != home.join("AGENTS.md")
+        && ws_agents_file != config_agents_file
         && let Ok(content) = tokio::fs::read_to_string(&ws_agents_file).await
         && !content.trim().is_empty()
     {
@@ -2324,6 +2647,7 @@ impl PrintAttemptOutcome {
 
 async fn run_prompt_print(
     mut params: ExecutionParams<'_>,
+    retry_system_prompt: Option<&str>,
     stream_tx: mpsc::Sender<StreamEvent>,
     mut pid_tx: Option<tokio::sync::oneshot::Sender<u32>>,
     idle_timeout_secs: u64,
@@ -2355,6 +2679,11 @@ async fn run_prompt_print(
             );
             params.conversation_id = None;
             params.is_first_turn = true;
+            if params.system_prompt.trim().is_empty()
+                && let Some(fb) = retry_system_prompt
+            {
+                params.system_prompt = fb;
+            }
             match Box::pin(run_prompt_print_once(
                 &params,
                 stream_tx,
@@ -2775,16 +3104,20 @@ async fn run_prompt_print_once(
         let remaining_timeout = max_exec_timeout
             .saturating_sub(start_time.elapsed())
             .max(Duration::from_secs(60));
-        let detached_guard = persistent::DetachedDrainerGuard::register(params.chat_id);
+        let (detached_guard, drainer_cancel) =
+            persistent::DetachedDrainerGuard::register(params.chat_id);
         cleanup_guard.disarm();
         spawn_background_reaper(
             child,
             child_pid,
             stdout_task,
             stderr_task,
+            tracker,
+            idle_timeout,
             remaining_timeout,
             budget_guard,
             Some(detached_guard),
+            drainer_cancel,
         );
 
         return Ok(PrintAttemptOutcome::done(ExecutionResult {
@@ -2841,6 +3174,12 @@ async fn run_prompt_print_once(
     if final_output.is_empty() && !stderr_text.trim().is_empty() {
         final_output = format!("Error:\n{}", stderr_text.trim());
     }
+    if exit_failed || !stdout_res.final_status.eq_ignore_ascii_case("SUCCESS") {
+        let redacted = persistent::redact_oauth_urls(&final_output);
+        if let Cow::Owned(clean) = redacted {
+            final_output = clean;
+        }
+    }
 
     if final_output.is_empty() {
         final_output = if exit_failed {
@@ -2888,6 +3227,29 @@ async fn run_prompt_print_once(
 impl AgyExecutor {
     /// Executes agy using the configured backend (`Persistent`, `Print`, or `Acp`) and streams
     /// structured [`StreamEvent`] items line-by-line.
+    pub async fn run_prompt_streaming(
+        params: ExecutionParams<'_>,
+        stream_tx: mpsc::Sender<StreamEvent>,
+        pid_tx: Option<tokio::sync::oneshot::Sender<u32>>,
+        idle_timeout_secs: u64,
+        max_execution_secs: u64,
+        turn_cancel: Option<CancellationToken>,
+    ) -> Result<ExecutionResult> {
+        Self::run_prompt_streaming_with_fallback(
+            params,
+            None,
+            stream_tx,
+            pid_tx,
+            idle_timeout_secs,
+            max_execution_secs,
+            turn_cancel,
+        )
+        .await
+    }
+
+    /// Executes agy using the configured backend, supplying an optional `fallback_system_prompt`
+    /// that is injected only if `params.system_prompt` was deduplicated and `agy` requires a
+    /// fresh-conversation retry after `ConversationNotFound`.
     #[tracing::instrument(
         skip_all,
         fields(
@@ -2898,14 +3260,36 @@ impl AgyExecutor {
             has_conv_id = params.conversation_id.is_some()
         )
     )]
-    pub async fn run_prompt_streaming(
+    pub async fn run_prompt_streaming_with_fallback(
         params: ExecutionParams<'_>,
+        fallback_system_prompt: Option<&str>,
         stream_tx: mpsc::Sender<StreamEvent>,
         mut pid_tx: Option<tokio::sync::oneshot::Sender<u32>>,
         idle_timeout_secs: u64,
         max_execution_secs: u64,
         turn_cancel: Option<CancellationToken>,
     ) -> Result<ExecutionResult> {
+        if !params.system_prompt.trim().is_empty() {
+            remember_chat_system_prompt(params.chat_id, params.system_prompt);
+        }
+        let cached_fallback = if fallback_system_prompt
+            .map(str::trim)
+            .is_some_and(|s| !s.is_empty())
+            || !params.system_prompt.trim().is_empty()
+        {
+            None
+        } else {
+            cached_chat_system_prompt(params.chat_id)
+        };
+        let retry_system_prompt = fallback_system_prompt
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .or_else(|| {
+                let s = params.system_prompt.trim();
+                (!s.is_empty()).then_some(s)
+            })
+            .or(cached_fallback.as_deref());
+
         match params.backend {
             ExecutorBackend::Acp => {
                 if will_use_acp(
@@ -2921,7 +3305,9 @@ impl AgyExecutor {
                     );
                     match Box::pin(acp::run_prompt_acp(
                         &params,
+                        retry_system_prompt,
                         stream_tx.clone(),
+                        &mut pid_tx,
                         idle_timeout_secs,
                         max_execution_secs,
                         turn_cancel.clone(),
@@ -2958,6 +3344,7 @@ impl AgyExecutor {
                 } else {
                     match Box::pin(persistent::run_prompt_persistent(
                         &params,
+                        retry_system_prompt,
                         stream_tx.clone(),
                         &mut pid_tx,
                         idle_timeout_secs,
@@ -2967,6 +3354,48 @@ impl AgyExecutor {
                     .await
                     {
                         Ok(result) => return Ok(result),
+                        Err(persistent::PersistentRunError::DeterministicInitError(err_msg)) => {
+                            warn!(
+                                chat_id = params.chat_id,
+                                error = %err_msg,
+                                "Persistent stream-json init failed deterministically; returning terminal error without Print fallback"
+                            );
+                            let conv_id = normalize_conversation_id(
+                                params.conversation_id.map(str::to_string),
+                            );
+                            let formatted = format!("❌ {err_msg}");
+                            let _ = stream_tx.send(StreamEvent::Error(err_msg)).await;
+                            let _ = stream_tx
+                                .send(StreamEvent::Result(Box::new(StreamResultData {
+                                    conversation_id: conv_id.clone(),
+                                    response: formatted.clone(),
+                                    status: "ERROR".to_string(),
+                                    usage: None,
+                                    context_tokens: None,
+                                    num_turns: None,
+                                    saw_checkpoint: false,
+                                    duration_seconds: None,
+                                    finished_reason: Some("init_error".to_string()),
+                                    structured_output: None,
+                                })))
+                                .await;
+                            return Ok(ExecutionResult {
+                                output: formatted,
+                                conversation_id: conv_id,
+                                status: "ERROR".to_string(),
+                                usage: None,
+                                usage_is_cumulative: false,
+                                system_prompt_sent: false,
+                                context_tokens: None,
+                                num_turns: None,
+                                saw_checkpoint: false,
+                                duration_seconds: None,
+                                detached: false,
+                                conversation_reset: false,
+                                finished_reason: Some("init_error".to_string()),
+                                structured_output: None,
+                            });
+                        }
                         Err(persistent::PersistentRunError::SpawnOrInitFailed(err)) => {
                             warn!(
                                 chat_id = params.chat_id,
@@ -2982,6 +3411,7 @@ impl AgyExecutor {
 
         Box::pin(run_prompt_print(
             params,
+            retry_system_prompt,
             stream_tx,
             pid_tx,
             idle_timeout_secs,
@@ -3120,6 +3550,7 @@ impl AgyExecutor {
     }
 
     pub async fn list_plugins() -> Result<String> {
+        let _cli_guard = crate::quota::metadata_cli_lock().lock().await;
         let clean = Self::run_cli_command(&["plugin", "list"]).await?;
         if clean.is_empty() {
             Ok("No active plugins installed.".to_string())
@@ -3148,7 +3579,10 @@ impl AgyExecutor {
     }
 
     pub async fn show_changelog() -> Result<String> {
-        let clean = Self::run_cli_command(&["changelog"]).await?;
+        let clean = {
+            let _cli_guard = crate::quota::metadata_cli_lock().lock().await;
+            Self::run_cli_command(&["changelog"]).await?
+        };
         if clean.is_empty() {
             let ver = Self::get_version().await;
             Ok(format!(
@@ -3356,6 +3790,7 @@ impl AgyExecutor {
 
     /// Run `agy update` to upgrade CLI (with passwordless sudo fallback if permission denied).
     pub async fn run_update() -> Result<String> {
+        let _cli_guard = crate::quota::metadata_cli_lock().lock().await;
         let agy_bin = get_agy_path();
         let out = exec_command_with_timeout(agy_bin, &["update"], CLI_UPDATE_TIMEOUT, "agy update")
             .await?;
@@ -3403,11 +3838,13 @@ impl AgyExecutor {
 
     /// Run `agy mcp` subcommands.
     pub async fn run_mcp_cmd(args: &[&str]) -> Result<String> {
+        let _cli_guard = crate::quota::metadata_cli_lock().lock().await;
         Self::run_agy_subcommand("mcp", args).await
     }
 
     /// Run `agy plugin` subcommands.
     pub async fn run_plugin_cmd(args: &[&str]) -> Result<String> {
+        let _cli_guard = crate::quota::metadata_cli_lock().lock().await;
         Self::run_agy_subcommand("plugin", args).await
     }
 }
@@ -3422,6 +3859,8 @@ struct ConversationMetadataFile {
 struct ConversationMetadataEntry {
     #[serde(default)]
     is_internal: bool,
+    #[serde(default)]
+    archived: bool,
     #[serde(default)]
     last_modified_time: Option<String>,
     #[serde(default)]
@@ -3441,6 +3880,8 @@ struct ConversationSummaryMeta {
     updated_at: Option<String>,
     #[serde(rename = "Internal", default)]
     internal: bool,
+    #[serde(rename = "Archived", default)]
+    archived: bool,
 }
 
 async fn has_brain_file(brain_dirs: &[PathBuf], conv_id: &str, filename: &str) -> bool {
@@ -3486,7 +3927,13 @@ async fn load_recent_conversations_from_metadata(
             if id.starts_with('.') || id.len() < 8 {
                 continue;
             }
-            if entry.is_internal || entry.summary.as_ref().is_some_and(|s| s.internal) {
+            if entry.is_internal
+                || entry.archived
+                || entry
+                    .summary
+                    .as_ref()
+                    .is_some_and(|s| s.internal || s.archived)
+            {
                 continue;
             }
 
@@ -3981,6 +4428,7 @@ mod tests {
         let default_max = make_args("", "max");
         let max_idx = default_max.iter().position(|a| a == "--effort").unwrap();
         assert_eq!(default_max[max_idx + 1], "xhigh");
+        assert!(default_max.contains(&"--no-server".to_string()));
         assert!(
             !default_xhigh.contains(&"--add-dir".to_string()),
             "primary workspace is mounted via current_dir and must not be duplicated via --add-dir"
@@ -4268,6 +4716,11 @@ mod tests {
                     "is_internal": true,
                     "last_modified_time": "2026-11-21T12:00:00Z",
                     "summary": { "Title": "Subagent Worker", "Preview": "internal", "NumSteps": 5 }
+                },
+                "conv-archived-01": {
+                    "is_internal": false,
+                    "last_modified_time": "2026-11-21T11:30:00Z",
+                    "summary": { "Title": "Archived Chat", "Preview": "old", "Archived": true }
                 },
                 "conv-older-0002": {
                     "is_internal": false,
@@ -4707,6 +5160,22 @@ mod tests {
             "  /rename new-name"
         ));
         assert!(is_persistent_incompatible_slash_command("/quota"));
+        for cmd in [
+            "/agents",
+            "/changelog",
+            "/config",
+            "/settings",
+            "/hooks",
+            "/permissions",
+            "/plugin",
+            "/skills",
+        ] {
+            assert!(
+                is_persistent_incompatible_slash_command(cmd),
+                "{cmd} must be routed away from persistent stream-json"
+            );
+            assert!(!format_effective_prompt_with_flag(cmd, "rules").1);
+        }
         assert!(!is_persistent_incompatible_slash_command(
             "/plan build feature"
         ));
@@ -4932,5 +5401,161 @@ mod tests {
             ),
             "No conversations to compact."
         );
+    }
+
+    #[tokio::test]
+    async fn growth_compaction_and_precompact_backup_pruning_work_accurately() {
+        use super::{
+            AUTO_COMPACT_DB_COOLDOWN_SECS, AUTO_COMPACT_DB_GROWTH_MIN_BYTES,
+            AUTO_COMPACT_DB_MIN_BYTES, conversation_db_needs_compact_with_growth,
+            prune_stale_precompact_backups_in_dir,
+        };
+        use std::time::SystemTime;
+
+        let now_unix: i64 = 1_750_000_000;
+        let mod_recent = SystemTime::UNIX_EPOCH + Duration::from_secs(1_749_999_990);
+        let prev_old = now_unix - AUTO_COMPACT_DB_COOLDOWN_SECS - 60;
+        let prev_recent = now_unix - 3600;
+
+        // Below 10 MiB floor -> skip.
+        assert!(!conversation_db_needs_compact_with_growth(
+            AUTO_COMPACT_DB_MIN_BYTES - 1,
+            mod_recent,
+            None,
+            None,
+            now_unix,
+        ));
+        // Never compacted and >= 10 MiB -> compact.
+        assert!(conversation_db_needs_compact_with_growth(
+            AUTO_COMPACT_DB_MIN_BYTES,
+            mod_recent,
+            None,
+            None,
+            now_unix,
+        ));
+        // Small +0.6 MiB growth on 44 MiB DB after 24h -> skip (no daily thrashing).
+        let base_44m = 44 * 1024 * 1024;
+        assert!(!conversation_db_needs_compact_with_growth(
+            base_44m + 600 * 1024,
+            mod_recent,
+            Some(base_44m),
+            Some(prev_old),
+            now_unix,
+        ));
+        // +20% growth on 44 MiB DB within 24h cooldown -> skip.
+        assert!(!conversation_db_needs_compact_with_growth(
+            base_44m + 12 * 1024 * 1024,
+            mod_recent,
+            Some(base_44m),
+            Some(prev_recent),
+            now_unix,
+        ));
+        // +10 MiB growth after 24h cooldown -> compact!
+        assert!(conversation_db_needs_compact_with_growth(
+            100 * 1024 * 1024 + AUTO_COMPACT_DB_GROWTH_MIN_BYTES,
+            mod_recent,
+            Some(100 * 1024 * 1024),
+            Some(prev_old),
+            now_unix,
+        ));
+        // +20% growth on 20 MiB DB (+4 MiB) after 24h cooldown -> compact!
+        assert!(conversation_db_needs_compact_with_growth(
+            24 * 1024 * 1024,
+            mod_recent,
+            Some(20 * 1024 * 1024),
+            Some(prev_old),
+            now_unix,
+        ));
+
+        // Backup pruning: orphan older than 1h removed, tracked younger than max_age_days kept.
+        let base = std::env::temp_dir().join(format!("agygram_precompact_{}", std::process::id()));
+        let _ = tokio::fs::remove_dir_all(&base).await;
+        tokio::fs::create_dir_all(&base).await.unwrap();
+        tokio::fs::write(base.join("tracked-1.db"), b"keep")
+            .await
+            .unwrap();
+        tokio::fs::write(base.join("orphan-1.db"), b"drop")
+            .await
+            .unwrap();
+        tokio::fs::write(base.join("notes.txt"), b"ignore")
+            .await
+            .unwrap();
+
+        let future_now = SystemTime::now() + Duration::from_secs(7200);
+        let removed = prune_stale_precompact_backups_in_dir(
+            &base,
+            7,
+            &["tracked-1".to_string()],
+            future_now,
+        )
+        .await;
+        assert_eq!(removed, 1);
+        assert!(tokio::fs::try_exists(base.join("tracked-1.db")).await.unwrap());
+        assert!(!tokio::fs::try_exists(base.join("orphan-1.db")).await.unwrap());
+        assert!(tokio::fs::try_exists(base.join("notes.txt")).await.unwrap());
+
+        let _ = tokio::fs::remove_dir_all(&base).await;
+    }
+
+    #[tokio::test]
+    async fn stdout_reader_handles_detach_grace_race_without_dropping_final_result() {
+        use std::process::Stdio;
+        use tokio::process::Command;
+
+        // Simulates race: coordinator receives Turn1Done, times out grace, sends Detached and drops
+        // turn_done_rx right as Result arrives. Detached StreamEvent::Result must still be flushed!
+        let mut child = Command::new("sh")
+            .arg("-c")
+            .arg(
+                r#"printf '%s\n' '{"event":"step_update","step_update":{"text_delta":"Turn1"}}' '{"event":"step_update","step_update":{"step_type":"agent_response","state":"DONE"}}'; sleep 0.05; printf '%s\n' '{"event":"step_update","step_update":{"text_delta":"Turn2"}}' '{"event":"result","result":{"conversation_id":"conv-race","status":"SUCCESS","response":"Turn2"}}'"#,
+            )
+            .stdout(Stdio::piped())
+            .kill_on_drop(true)
+            .spawn()
+            .expect("spawn sh");
+        let stdout = child.stdout.take().expect("stdout");
+
+        let tracker = super::ActivityTracker::new();
+        let (stream_tx, mut stream_rx) = mpsc::channel(32);
+        let (turn_done_tx, mut turn_done_rx) = mpsc::channel(4);
+        let (detach_tx, detach_rx) = tokio::sync::watch::channel(DetachDecision::Pending);
+
+        let reader_handle =
+            super::spawn_stdout_reader(stdout, tracker, stream_tx, turn_done_tx, detach_rx);
+
+        let sig = tokio::time::timeout(Duration::from_secs(2), turn_done_rx.recv())
+            .await
+            .expect("turn1 timely")
+            .expect("turn1 present");
+        assert!(matches!(sig, TurnSignal::Turn1Done(_)));
+
+        // Drop turn_done_rx and mark Detached, mirroring grace timeout in run_prompt_print_once.
+        drop(turn_done_rx);
+        let _ = detach_tx.send(DetachDecision::Detached);
+
+        let mut seen = Vec::new();
+        while let Ok(Some(ev)) =
+            tokio::time::timeout(Duration::from_secs(2), stream_rx.recv()).await
+        {
+            seen.push(ev);
+        }
+        assert!(
+            seen.iter().any(|ev| matches!(
+                ev,
+                StreamEvent::TurnComplete { text } if text == "Turn2"
+            )),
+            "unflushed Turn2 text must be flushed on detached Result: {seen:?}"
+        );
+        assert!(
+            seen.iter().any(|ev| matches!(
+                ev,
+                StreamEvent::Result(r)
+                    if r.conversation_id.as_deref() == Some("conv-race")
+                        && r.response.is_empty()
+            )),
+            "detached StreamEvent::Result must not be dropped when turn_done_rx is closed: {seen:?}"
+        );
+        let _ = reader_handle.await;
+        let _ = child.wait().await;
     }
 }

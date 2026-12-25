@@ -22,7 +22,7 @@ use crate::text;
 use anyhow::{Context, Result};
 use rustc_hash::{FxHashMap, FxHashSet};
 use serde::Deserialize;
-use std::collections::HashMap;
+use std::collections::{HashMap, VecDeque};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -41,6 +41,9 @@ const MAX_TRANSIENT_RETRIES: u32 = 5;
 const TRANSIENT_BACKOFF_BASE_SECS: u64 = 4;
 const TRANSIENT_BACKOFF_MAX_SECS: u64 = 120;
 const MAX_CACHED_CONVERSATIONS: usize = 256;
+const MAX_LEDGER_ENTRIES_PER_CONV: usize = 512;
+const MAX_PROCESSED_FILES_PER_CONV: usize = 1024;
+const LEDGER_DEBOUNCE_SECS: u64 = 15;
 const MAX_NOTIFICATION_BODY_CHARS: usize = 2600;
 const AGY_READ_LEDGER_FILE: &str = "read.json";
 const AGYGRAM_NOTIFIED_FILE: &str = "agygram_notified.json";
@@ -98,11 +101,50 @@ struct ConversationCache {
     missing_probe_misses: u32,
     last_dir_mtime: Option<SystemTime>,
     notified_ledger: HashMap<String, bool>,
+    notified_order: VecDeque<String>,
     notified_loaded: bool,
     is_fresh_bootstrap: bool,
+    ledger_dirty: bool,
+    last_ledger_flush: Option<tokio::time::Instant>,
     processed_files: FxHashSet<String>,
+    processed_order: VecDeque<String>,
     failed_attempts: FxHashMap<String, (u32, tokio::time::Instant)>,
     has_pending: bool,
+}
+
+impl ConversationCache {
+    fn mark_notified(&mut self, msg_id: String) {
+        if self.notified_ledger.insert(msg_id.clone(), true).is_none() {
+            self.notified_order.push_back(msg_id);
+        }
+        while self.notified_ledger.len() > MAX_LEDGER_ENTRIES_PER_CONV {
+            if let Some(oldest) = self.notified_order.pop_front() {
+                self.notified_ledger.remove(&oldest);
+            } else {
+                break;
+            }
+        }
+    }
+
+    fn mark_processed(&mut self, file_name: String) {
+        if self.processed_files.insert(file_name.clone()) {
+            self.processed_order.push_back(file_name);
+        }
+        while self.processed_files.len() > MAX_PROCESSED_FILES_PER_CONV {
+            if let Some(oldest) = self.processed_order.pop_front() {
+                self.processed_files.remove(&oldest);
+            } else {
+                break;
+            }
+        }
+    }
+}
+
+enum LedgerLoadResult {
+    Loaded(HashMap<String, bool>),
+    NotFound,
+    Corrupt,
+    IoError,
 }
 
 /// Resolves the system messages directory for a conversation ID across all active brain
@@ -123,40 +165,51 @@ async fn get_brain_messages_dir_async(conv_id: &str) -> Option<PathBuf> {
     None
 }
 
-/// Loads a JSON `id -> bool` ledger file, returning `(map, file_existed_on_disk)`.
-async fn load_json_ledger(path: &Path) -> (HashMap<String, bool>, bool) {
+/// Loads a JSON `id -> bool` ledger file, distinguishing `NotFound`, parse corruption, and
+/// transient I/O errors so temporary read errors never wipe `agygram_notified.json`.
+async fn load_json_ledger_status(path: &Path) -> LedgerLoadResult {
     match tokio::fs::read_to_string(path).await {
         Ok(content) => match serde_json::from_str::<HashMap<String, bool>>(&content) {
-            Ok(map) => (map, true),
+            Ok(map) => LedgerLoadResult::Loaded(map),
             Err(err) => {
                 warn!(
                     path = %path.display(),
                     error = %err,
                     "failed to parse notification ledger JSON"
                 );
-                (HashMap::new(), true)
+                LedgerLoadResult::Corrupt
             }
         },
-        Err(err) if err.kind() == std::io::ErrorKind::NotFound => (HashMap::new(), false),
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => LedgerLoadResult::NotFound,
         Err(err) => {
             warn!(
                 path = %path.display(),
                 error = %err,
                 "failed to read notification ledger"
             );
-            (HashMap::new(), false)
+            LedgerLoadResult::IoError
         }
     }
 }
 
 /// Reads Antigravity CLI's own `read.json` ledger (read-only; never written by `agygram`).
 async fn load_agy_read_ledger(dir: &Path) -> HashMap<String, bool> {
-    load_json_ledger(&dir.join(AGY_READ_LEDGER_FILE)).await.0
+    match load_json_ledger_status(&dir.join(AGY_READ_LEDGER_FILE)).await {
+        LedgerLoadResult::Loaded(map) => map,
+        LedgerLoadResult::NotFound | LedgerLoadResult::Corrupt | LedgerLoadResult::IoError => {
+            HashMap::new()
+        }
+    }
 }
 
-/// Reads `agygram`'s dedicated `agygram_notified.json` ledger, returning `(map, existed)`.
+/// Reads `agygram`'s dedicated `agygram_notified.json` ledger.
+#[cfg(test)]
 async fn load_notified_ledger(dir: &Path) -> (HashMap<String, bool>, bool) {
-    load_json_ledger(&dir.join(AGYGRAM_NOTIFIED_FILE)).await
+    match load_json_ledger_status(&dir.join(AGYGRAM_NOTIFIED_FILE)).await {
+        LedgerLoadResult::Loaded(map) => (map, true),
+        LedgerLoadResult::Corrupt => (HashMap::new(), true),
+        LedgerLoadResult::NotFound | LedgerLoadResult::IoError => (HashMap::new(), false),
+    }
 }
 
 /// Atomically persists `agygram_notified.json` without ever touching `agy`'s `read.json`.
@@ -176,7 +229,7 @@ async fn save_notified_ledger(dir: &Path, map: &HashMap<String, bool>) -> Result
         file.write_all(&bytes)
             .await
             .with_context(|| format!("write {}", tmp.display()))?;
-        file.sync_all()
+        file.sync_data()
             .await
             .with_context(|| format!("sync {}", tmp.display()))?;
         tokio::fs::rename(&tmp, &target)
@@ -453,7 +506,11 @@ async fn resolve_cached_messages_dir(
                 cache.messages_dir = None;
                 cache.last_dir_mtime = None;
                 cache.notified_loaded = false;
+                cache.notified_order.clear();
+                cache.ledger_dirty = false;
+                cache.last_ledger_flush = None;
                 cache.processed_files.clear();
+                cache.processed_order.clear();
                 cache.failed_attempts.clear();
                 cache.missing_probe_misses = 0;
                 cache.next_missing_probe = None;
@@ -558,9 +615,16 @@ where
         .and_then(|t| SystemTime::now().duration_since(t).ok())
         .is_some_and(|age| age >= Duration::from_secs(1));
 
+    let now_instant = tokio::time::Instant::now();
+    let pending_debounced_flush = cache.ledger_dirty
+        && cache
+            .last_ledger_flush
+            .is_none_or(|t| now_instant.saturating_duration_since(t) >= Duration::from_secs(LEDGER_DEBOUNCE_SECS));
+
     if mtime_settled
         && cache.notified_loaded
         && !cache.has_pending
+        && !pending_debounced_flush
         && cache.last_dir_mtime.is_some()
         && cache.last_dir_mtime == dir_mtime
     {
@@ -568,10 +632,33 @@ where
     }
 
     if !cache.notified_loaded {
-        let (map, existed) = load_notified_ledger(messages_dir).await;
-        cache.notified_ledger = map;
-        cache.is_fresh_bootstrap = !existed;
-        cache.notified_loaded = true;
+        match load_json_ledger_status(&messages_dir.join(AGYGRAM_NOTIFIED_FILE)).await {
+            LedgerLoadResult::Loaded(map) => {
+                cache.notified_order.clear();
+                cache.notified_order.extend(map.keys().cloned());
+                cache.notified_ledger = map;
+                cache.is_fresh_bootstrap = false;
+                cache.notified_loaded = true;
+            }
+            LedgerLoadResult::NotFound => {
+                cache.notified_ledger.clear();
+                cache.notified_order.clear();
+                cache.is_fresh_bootstrap = true;
+                cache.notified_loaded = true;
+            }
+            LedgerLoadResult::Corrupt => {
+                cache.notified_ledger.clear();
+                cache.notified_order.clear();
+                cache.is_fresh_bootstrap = false;
+                cache.notified_loaded = true;
+            }
+            LedgerLoadResult::IoError => {
+                // Keep `notified_loaded = false` on transient I/O errors so we retry later
+                // without overwriting `agygram_notified.json`.
+                cache.has_pending = true;
+                return Ok(());
+            }
+        }
     }
 
     let mut dir_entries = tokio::fs::read_dir(messages_dir)
@@ -591,6 +678,10 @@ where
                 {
                     continue;
                 }
+                if entry.file_type().await.is_ok_and(|ft| !ft.is_file() && !ft.is_symlink()) {
+                    cache.mark_processed(file_name.to_owned());
+                    continue;
+                }
                 candidate_files.push((file_name.to_owned(), entry.path()));
             }
             Ok(None) => break,
@@ -608,7 +699,20 @@ where
     }
 
     if candidate_files.is_empty() {
-        cache.last_dir_mtime = dir_mtime;
+        if pending_debounced_flush
+            && save_notified_ledger(messages_dir, &cache.notified_ledger)
+                .await
+                .is_ok()
+        {
+            cache.ledger_dirty = false;
+            cache.last_ledger_flush = Some(tokio::time::Instant::now());
+            cache.last_dir_mtime = tokio::fs::metadata(messages_dir)
+                .await
+                .ok()
+                .and_then(|meta| meta.modified().ok());
+        } else {
+            cache.last_dir_mtime = dir_mtime;
+        }
         cache.has_pending = false;
         cache.is_fresh_bootstrap = false;
         return Ok(());
@@ -620,7 +724,7 @@ where
 
     candidate_files.sort_unstable_by(|a, b| a.0.cmp(&b.0));
 
-    let mut ledger_modified = false;
+    let mut flush_now = false;
     let mut any_failed = false;
 
     for (file_name, file_path) in candidate_files {
@@ -636,17 +740,50 @@ where
             continue;
         }
 
+        if tokio::fs::metadata(&file_path)
+            .await
+            .is_ok_and(|meta| !meta.is_file())
+        {
+            cache.failed_attempts.remove(&file_name);
+            cache.mark_processed(file_name);
+            continue;
+        }
+
         let content = match tokio::fs::read_to_string(&file_path).await {
             Ok(c) => c,
             Err(err) => {
-                warn!(
-                    chat_id,
-                    conv_id,
-                    path = %file_path.display(),
-                    error = %err,
-                    "failed to read notification file"
-                );
-                any_failed = true;
+                let next_attempts = cache
+                    .failed_attempts
+                    .get(&file_name)
+                    .map_or(1, |(prev, _)| prev.saturating_add(1));
+                if next_attempts >= MAX_TRANSIENT_RETRIES {
+                    warn!(
+                        chat_id,
+                        conv_id,
+                        path = %file_path.display(),
+                        attempts = next_attempts,
+                        error = %err,
+                        "notification file remained unreadable after max retries; marking processed"
+                    );
+                    cache.failed_attempts.remove(&file_name);
+                    cache.mark_processed(file_name);
+                } else {
+                    let backoff = transient_backoff_duration(next_attempts);
+                    warn!(
+                        chat_id,
+                        conv_id,
+                        path = %file_path.display(),
+                        attempts = next_attempts,
+                        retry_secs = backoff.as_secs(),
+                        error = %err,
+                        "failed to read notification file; backing off"
+                    );
+                    cache.failed_attempts.insert(
+                        file_name,
+                        (next_attempts, tokio::time::Instant::now() + backoff),
+                    );
+                    any_failed = true;
+                }
                 continue;
             }
         };
@@ -671,7 +808,8 @@ where
                         error = %err,
                         "failed to parse stale notification JSON; marking processed"
                     );
-                    cache.processed_files.insert(file_name);
+                    cache.failed_attempts.remove(&file_name);
+                    cache.mark_processed(file_name);
                 }
                 continue;
             }
@@ -680,16 +818,15 @@ where
         // Already notified by `agygram` in an earlier tick.
         if cache.notified_ledger.contains_key(&msg.id) {
             cache.failed_attempts.remove(&file_name);
-            cache.processed_files.insert(file_name);
+            cache.mark_processed(file_name);
             continue;
         }
 
         // Already consumed by `agy` CLI during an active turn (`read.json` has `msg.id: true`).
+        // Track only in-memory `processed_files` so we don't bloat or rewrite `agygram_notified.json`.
         if agy_read_ledger.get(&msg.id).copied().unwrap_or(false) {
-            cache.notified_ledger.insert(msg.id, true);
             cache.failed_attempts.remove(&file_name);
-            cache.processed_files.insert(file_name);
-            ledger_modified = true;
+            cache.mark_processed(file_name);
             continue;
         }
 
@@ -704,10 +841,13 @@ where
         if (raw_title.is_empty() && raw_body.is_empty())
             || is_internal_agent_plumbing(&msg, raw_title, raw_body)
         {
-            cache.notified_ledger.insert(msg.id, true);
+            cache.mark_notified(msg.id);
             cache.failed_attempts.remove(&file_name);
-            cache.processed_files.insert(file_name);
-            ledger_modified = true;
+            cache.mark_processed(file_name);
+            cache.ledger_dirty = true;
+            if cache.is_fresh_bootstrap {
+                flush_now = true;
+            }
             continue;
         }
 
@@ -719,10 +859,11 @@ where
                 .duration_since(mtime)
                 .is_ok_and(|age| age > BOOTSTRAP_MAX_MESSAGE_AGE)
         {
-            cache.notified_ledger.insert(msg.id, true);
+            cache.mark_notified(msg.id);
             cache.failed_attempts.remove(&file_name);
-            cache.processed_files.insert(file_name);
-            ledger_modified = true;
+            cache.mark_processed(file_name);
+            cache.ledger_dirty = true;
+            flush_now = true;
             continue;
         }
 
@@ -737,10 +878,11 @@ where
                     chunks = chunk_count,
                     "delivered proactive notification"
                 );
-                cache.notified_ledger.insert(msg.id, true);
+                cache.mark_notified(msg.id);
                 cache.failed_attempts.remove(&file_name);
-                cache.processed_files.insert(file_name);
-                ledger_modified = true;
+                cache.mark_processed(file_name);
+                cache.ledger_dirty = true;
+                flush_now = true;
             }
             DeliveryOutcome::PermanentError => {
                 warn!(
@@ -750,10 +892,11 @@ where
                     file = %file_name,
                     "permanent notification delivery error; marking processed to stop retry loop"
                 );
-                cache.notified_ledger.insert(msg.id, true);
+                cache.mark_notified(msg.id);
                 cache.failed_attempts.remove(&file_name);
-                cache.processed_files.insert(file_name);
-                ledger_modified = true;
+                cache.mark_processed(file_name);
+                cache.ledger_dirty = true;
+                flush_now = true;
             }
             DeliveryOutcome::TransientError => {
                 if cancel.is_cancelled() {
@@ -773,10 +916,11 @@ where
                         attempts = next_attempts,
                         "proactive notification exceeded max transient retries; dropping"
                     );
-                    cache.notified_ledger.insert(msg.id, true);
+                    cache.mark_notified(msg.id);
                     cache.failed_attempts.remove(&file_name);
-                    cache.processed_files.insert(file_name);
-                    ledger_modified = true;
+                    cache.mark_processed(file_name);
+                    cache.ledger_dirty = true;
+                    flush_now = true;
                 } else {
                     let backoff = transient_backoff_duration(next_attempts);
                     cache.failed_attempts.insert(
@@ -791,11 +935,20 @@ where
 
     cache.is_fresh_bootstrap = false;
 
-    if ledger_modified {
+    let should_flush = cache.ledger_dirty
+        && (flush_now
+            || cache.last_ledger_flush.is_none_or(|t| {
+                tokio::time::Instant::now().saturating_duration_since(t)
+                    >= Duration::from_secs(LEDGER_DEBOUNCE_SECS)
+            }));
+
+    if should_flush {
         if save_notified_ledger(messages_dir, &cache.notified_ledger)
             .await
             .is_ok()
         {
+            cache.ledger_dirty = false;
+            cache.last_ledger_flush = Some(tokio::time::Instant::now());
             cache.last_dir_mtime = tokio::fs::metadata(messages_dir)
                 .await
                 .ok()
@@ -1009,7 +1162,8 @@ mod tests {
         process_messages_in_dir(&bot, 42, "conv-1", &dir, mtime1, &mut cache, &cancel)
             .await
             .unwrap();
-        assert!(cache.notified_ledger.contains_key("m1"));
+        assert!(cache.processed_files.contains("001.json"));
+        assert!(!cache.notified_ledger.contains_key("m1"));
         assert!(!cache.has_pending);
 
         // 2. Simulate an active `agy` turn writing `002.json` AND marking `m2: true` in `read.json`,
@@ -1039,7 +1193,11 @@ mod tests {
             !cache.has_pending,
             "consumed m2 and run_command m3 must be skipped without attempting Telegram HTTP send"
         );
-        assert!(cache.notified_ledger.contains_key("m2"));
+        assert!(cache.processed_files.contains("002.json"));
+        assert!(
+            !cache.notified_ledger.contains_key("m2"),
+            "read.json-consumed entries must not bloat agygram_notified.json"
+        );
         assert!(cache.notified_ledger.contains_key("m3"));
 
         // Verify `agy`'s `read.json` was NEVER overwritten (m3 is NOT in read.json):
